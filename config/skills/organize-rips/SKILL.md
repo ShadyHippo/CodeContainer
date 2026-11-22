@@ -514,14 +514,19 @@ work but die with the session.
 
 ### B.5 Permissions on a shared NAS
 
-Files written by a root container land as `root:root` with `644` on the share.
-They are readable, so Jellyfin plays them — but the user's file manager cannot
-edit or move them, which surfaces as "permissions are wrong" even though nothing
-is broken.
+New files this container writes are `666` and new directories are `777` (the
+entrypoint sets `umask 0000`). That is what lets a sibling container such as
+Krusader (`nobody:users`, `99:100` on Unraid) take them: moving or deleting a
+file needs write+execute on its **directory**, not on the file. Files are still
+owned by `root`, and a copy that preserves modes (`rsync -a`, `cp -a`, `tar`)
+recreates the problem.
 
-- Fix before handoff, every time: `chown -R nobody:users <dir>` (99:100 on
-  Unraid) and `chmod -R a+rwX <dir>`. Capital `X`: directories get `777`,
-  files stay `666`, and no `.mkv` is marked executable.
+- Sweep before handoff when anything looks off: `chown -R 99:100 <dir>` and
+  `chmod -R a+rwX <dir>`. Use the numbers: inside this image `nobody` is
+  `65534`, not Unraid's `99`. Capital `X`: directories get `777`, files stay
+  `666`, and no `.mkv` is marked executable.
+- Check the **directory** too. A `755 root:root` parent blocks moves even when
+  every file inside is world-writable.
 - On Unraid the GUI equivalent is **Tools → New Permissions**, which is
   per-share and sweeps the whole share.
 - State the distinction when it comes up: read-only is fine for playback,

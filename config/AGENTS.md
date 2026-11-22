@@ -195,10 +195,18 @@ investigating a problem; a two-line "still going" is what is wanted. A recurring
 scheduled task bound to the thread is the reliable mechanism — delete it when the
 job finishes.
 
-When handing files to the user on a shared volume, leave them usable:
-`chown -R nobody:users` and `chmod -R a+rwX` (capital X keeps directories `777`
-and files `666`) before saying it is done. Root-owned output is readable but the
-user's file manager cannot move it, which reads as "permissions are broken".
+When handing files to the user on a shared volume, leave them usable. The
+container's umask is `0000`, so files an agent writes are already `666` and
+directories `777` — that is what lets a sibling container such as Krusader
+(`nobody:users`, `99:100`) move them out of a handoff folder. Anything that
+reproduces a restrictive mode (`rsync -a`, `cp -a`, `tar`, some `git`
+checkouts), or a directory that predates this, still needs fixing:
+
+    chown -R 99:100 <dir> && chmod -R a+rwX <dir>
+
+Use the numbers, not `nobody:users`: inside this image `nobody` is `65534`,
+Unraid's is `99`. Capital `X` keeps directories `777` and files `666` without
+marking media executable.
 
 ## Building container images
 

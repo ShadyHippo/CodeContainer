@@ -248,6 +248,7 @@ Key settings:
 | `PREVIEW_HOST`         | address or name used for demo links. Set it to the container's own LAN address (ipvlan/macvlan) or a name that resolves to it; if unset, `preview` detects the container's default-route address |
 | `GH_TOKEN`             | GitHub PAT for `gh` and git push over HTTPS          |
 | `SCRATCH_WIPE_ON_START`| wipe `/tmp` on start (default `1`)                   |
+| `UMASK`                | umask for everything the container writes (default `0000` → dirs `777`, files `666`, so a sibling `nobody:users` container can move them; set `0022` for root-only output) |
 | `T3_CHANNEL`           | runtime T3 Code channel override: empty (baked build), `latest` (stable), `nightly`, or a pinned version (e.g. `0.1.0`). Switches without an image rebuild |
 | `T3_VERSION`           | build arg for the T3 Code version baked into the image (default `latest` = stable). Set to `nightly` for nightly builds |
 | `SHM_SIZE`             | shared memory for headless browsers (default `4gb`)  |
@@ -635,6 +636,14 @@ scripts/scratch-sweep.sh   clear scratch while the container is stopped
   T3: it works, it just doesn't survive a rebuild.
 - **`yq` is the Python/jq wrapper**, not mikefarah's Go build: `yq '.key' file`
   works, `yq e '.'` does not.
+- **Output on a shared share is owned by `root`.** The container runs as root;
+  with the default `UMASK=0000` new files are `666` and directories `777`, so a
+  sibling container such as Krusader (`nobody:users`) can move them — deletion
+  needs write permission on the *directory*, not the file. Files copied with
+  modes preserved (`rsync -a`, `cp -a`, `tar`) and directories created before
+  this change can still be `755 root:root`, which blocks moves: fix with
+  `chown -R 99:100 <dir> && chmod -R a+rwX <dir>`. Use `99`, not `nobody`:
+  inside this image `nobody` is `65534`, Unraid's is `99`.
 - **Ports 30000-30099 must be free** on the host if you publish them (bridged
   mode), and must not sit inside the Linux ephemeral range (32768-60999).
   With an own LAN address there is no range to reserve.

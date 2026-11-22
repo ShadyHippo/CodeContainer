@@ -49,6 +49,14 @@ services:
       GH_TOKEN: "" # GitHub PAT: used by gh + git's credential helper
       GITHUB_TOKEN: "" # same value; some tools look for this name
 
+      # --- file permissions -------------------------------------------------
+      # The container runs as root, so output on a shared mount is owned by
+      # root:root. 0000 strips the umask, leaving directories 0777 and files
+      # 0666 - which is what lets a sibling container running as nobody:users
+      # (99:100, e.g. a file manager) move files out of a handoff folder.
+      # Set "0022" for the old root-only behaviour.
+      UMASK: "0000"
+
       # ---------------------------------------------------------------------
       PORT_BASE: "30000"
       PORT_END: "30099"

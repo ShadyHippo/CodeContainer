@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# --- file permissions ---------------------------------------------------------
+# This container runs as root, so by default anything an agent writes to a
+# shared mount - a finished encode, a rip, a file handed to another container -
+# lands as root:root 0755/0644. A sibling container such as a file manager runs
+# as nobody:users (99:100 on UnRaid): it can read those files, but it cannot
+# move or delete them, because that needs write+execute on the *directory*.
+# umask 0000 makes new directories 0777 and new files 0666, which is the
+# convention for a shared NAS handoff folder. Set UMASK=0022 to restore the old
+# root-only behaviour.
+umask "${UMASK:-0000}"
+
 T3_HOST="${T3_HOST:-0.0.0.0}"
 T3_PORT="${T3_PORT:-3773}"
 T3CODE_HOME="${T3CODE_HOME:-/root/.t3code}"
