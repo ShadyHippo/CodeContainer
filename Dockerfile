@@ -228,7 +228,7 @@ RUN set -eux; \
     esac; \
     DIST="https://nodejs.org/dist/latest-v${NODE_MAJOR}.x"; \
     curl -fsSLo /tmp/nodelist "$DIST/"; \
-    FILE="$(grep -m1 -oE "node-v[0-9]+\.[0-9]+\.[0-9]+-linux-${NARCH}\.tar\.xz" /tmp/nodelist)"; \
+    FILE="$(grep -oE "node-v[0-9]+\.[0-9]+\.[0-9]+-linux-${NARCH}\.tar\.xz" /tmp/nodelist | sed -n '1p')"; \
     rm -f /tmp/nodelist; \
     curl -fsSLo /tmp/node.tar.xz "$DIST/$FILE"; \
     tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
