@@ -40,7 +40,9 @@ const CONFIG = {
   stall: num(process.env.COUNCIL_STALL, 2),
   timeout: num(process.env.COUNCIL_TIMEOUT, 180),
   parallel: num(process.env.COUNCIL_PARALLEL, 5),
-  maxCost: num(process.env.COUNCIL_MAX_COST, 0.5),
+  // 0 = uncapped: no default spend guard. Set COUNCIL_MAX_COST or --max-cost
+  // to restore one.
+  maxCost: num(process.env.COUNCIL_MAX_COST, 0),
   rosterTtl: num(process.env.COUNCIL_ROSTER_TTL, 12 * 3600),
   stateDir: path.join(homedir(), ".config", "council"),
 };
@@ -122,7 +124,7 @@ class Meter {
     this.calls++;
   }
   over() {
-    return this.usd > this.limit;
+    return this.limit > 0 && this.usd > this.limit;
   }
 }
 
@@ -596,7 +598,7 @@ async function cmdRun(rest, flags) {
   if (flags["dry-run"]) {
     process.stdout.write(
       `council dry run\n\nbench:\n${members.map((m) => `  - ${m.id}${m.free ? " (free)" : ` ($${m.input}/${m.output} per Mtok)`}`).join("\n")}\n\n` +
-        `would run up to ${rounds} round(s), happy at >=${threshold}, budget $${maxCost}\n`,
+        `would run up to ${rounds} round(s), happy at >=${threshold}, budget ${maxCost > 0 ? "$" + maxCost : "uncapped"}\n`,
     );
     return 0;
   }
@@ -831,7 +833,8 @@ run
   Every round: every member grades every answer (self-scores excluded).
   Not unanimous? The harshest critic rewrites the best answer, and the council
   grades incumbent vs challenger blind, keeping the improvement.
-  Stops on unanimity, a plateau, the round limit or the cost guard.
+  Stops on unanimity, a plateau, the round limit, or the cost guard when one
+  is set.
   Artifacts land in .council/<timestamp>-<slug>/ (task, roster, every round's
   answers + grades + scores, final.md, report.md, run.json).
 
@@ -842,7 +845,7 @@ env
   COUNCIL_THRESHOLD   unanimity score, default 9
   COUNCIL_ROUNDS      default 4
   COUNCIL_TIMEOUT     seconds per model call, default 180
-  COUNCIL_MAX_COST    estimated dollar guard, default 0.5
+  COUNCIL_MAX_COST    estimated dollar guard, default none (0 = uncapped)
 
 exit: 0 unanimous · 3 stopped (artifacts still written) · 1 error`;
 

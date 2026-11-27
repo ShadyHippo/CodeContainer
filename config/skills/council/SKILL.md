@@ -1,107 +1,104 @@
 ---
 name: council
-description: Run a task through a council of five free-or-nearly-free models that answer independently, grade each other blind, and hill-climb until every judge clears the bar. Use when the user says "ask the council", "council this", "put it past the council", "have the council grade/improve X", or asks for cheap multi-model agreement before committing to an answer.
+description: Run a review or hill climb through three models — GLM 5.3 Flash, DeepSeek V4.1 Flash and MiMo v2.6 Flash — and loop until every member scores the work 9/10 or better, or the run plateaus. The members are free or near-free, so rounds cost pennies and there is no spend cap. Trigger this if the user says "council", "council this", "put it past the council", "have the council grade/improve X", or asks for multi-model review before committing to an answer.
 ---
 
-# The council
+# Council
 
-Five models answer. Five models grade every answer without knowing who wrote
-which. The harshest judge rewrites the leader from the collected criticisms, the
-council re-grades incumbent vs challenger blind, and the loop repeats until
-every judge scores the winner at or above the bar — or the run plateaus.
+Three models review. Each scores the work out of 10. Your agent fixes what they
+flag and requests a fresh review. Repeat until every member scores 9/10 or
+better, or two rounds in a row bring no improvement — then report the plateau
+honestly.
 
-The point is **cheap redundancy**: the bench is discovered at runtime from models
-that are free or effectively too cheap to meter, so a full run costs fractions
-of a cent and you can afford to be paranoid.
+The members are deliberately cheap: free or near-free models, chosen so a long
+loop costs pennies. There is no spend cap. The tradeoff is real: a 9 from this
+bench is not a 9 from a frontier model, so use the council to find and fix
+weaknesses, not to certify quality.
 
-## When to use it
+## The seats
 
-Use it when a second, third and fourth opinion is worth more than one strong
-model: prose and copy, plans and designs, reviews, tricky trade-off decisions,
-"is this actually good?", and anything the user wants hardened before it ships.
+Three fixed seats, one model per family, so three seats are three opinions and
+not three checkpoints of one model:
 
-Do **not** use it:
+| Seat | Model |
+| --- | --- |
+| 1 | `opencode-go/glm-5.3-flash` |
+| 2 | `opencode-go/deepseek-v4.1-flash` |
+| 3 | `opencode-go/mimo-v2.6-flash` |
 
-- when the task needs the repo, tools or a shell — members run in a scratch
-  directory with no repo access and are told not to use tools. Do the work
-  first, then council the *result*.
-- as a substitute for a real review of code that will run.
-- when the user asked for one specific model by name.
+If the user's instructions name council members, use those. If a seat cannot be
+reached, report it and carry on with the seats that answered; do not silently
+substitute. Personal seat settings belong in the user's `AGENTS.md`, not here.
 
-## Commands
+## Spawning members
 
-```bash
-council roster                    # who is on the bench, and what they cost
-council roster --check            # canary each pick and drop dead ones
-council run "<task>"              # the full loop (default: 4 rounds, happy at 9/10)
-council run "<task>" --dry-run    # bench + budget, no calls
+The seats run on this agent's own provider, so spawn each one as a subagent with
+its model set explicitly — one subagent per seat, all three in one batch, since
+they are independent. Never route members through other providers.
+
+Give each member the request and the relevant context: the code, the plan, or
+the text under review. Review members are read-only — they report findings and
+a score, and they do not edit. Tell them to stay on the task and not to use
+tools.
+
+Do not wait idle. When a result arrives, check its findings against the work at
+once and decide what to fix while the other members still run. Do not edit files
+while a member is still reviewing the same checkout.
+
+## Code review
+
+Before an audit, address outstanding PR comments, fix known issues, and run the
+relevant checks. Give council the updated implementation; do not defer known
+fixes until reviews return. If the user wants to discard the implementation and
+explore new ideas, skip fixes to code being replaced.
+
+Ask each member for a score out of 10 with the findings behind it. Count each
+full review pass as one round. A fresh review after fixes starts a new round.
+
+If the work should change, make the fixes and request a fresh review. Continue
+until every member scores 9/10 or better, or two straight rounds bring no
+improvement. If a member stalls below the bar with consistent criticism, say
+that plainly rather than rounding up.
+
+## Hill climb
+
+For answers, copy and plans, run the loop in two steps per round:
+
+1. Every member answers the task independently, in parallel, seeing only the
+   task.
+2. Every member grades every answer blind — anonymised, its own answer
+   excluded — out of 10.
+
+Rewrite the leading answer from the criticisms collected across all grades, and
+put the rewrite up for a blind re-grade next round. Stop under the same rule:
+every member at 9/10, or two stalled rounds.
+
+## Scores
+
+If a member gives no score, write `no score`. Do not invent one. If a member
+disagrees with the others, report the disagreement; do not average it away.
+
+## Pull requests
+
+If the work ends in a pull request, put the results in the PR description. Put
+this section before the model and harness line at the end:
+
+```markdown
+## Council review
+
+Rounds: 2
+
+| Member | Round 1 | Round 2 |
+| --- | --- | --- |
+| GLM 5.3 Flash | 7/10 | 9/10 |
+| DeepSeek V4.1 Flash | 8/10 | 10/10 |
+| MiMo v2.6 Flash | 7/10 | 9/10 |
 ```
 
-Useful flags:
+If the PR is open, edit the description. Do not post a comment for this. If
+there is no PR, put the same results in the final reply only.
 
-| flag | meaning |
-| --- | --- |
-| `--rounds N` | round 1 is the cold answer; each extra round is a hill climb (default 4) |
-| `--threshold N` | every judge must score the winner at least this (default 9) |
-| `--stall N` | stop after N rounds with no improvement (default 2) |
-| `--file PATH` | inline a file into the task (repeatable, 200 KB cap each) |
-| `--models a,b,c` | override the discovered bench (skips the price ceiling) |
-| `--max-cost USD` | estimated spend guard (default $0.50) |
-| `--json` | machine-readable summary on stdout |
-| `--quiet` | suppress per-round progress on stderr |
+## Scope
 
-`council run` prints the final answer on stdout; progress, scores and the
-artifact path go to stderr. Exit codes: **0** unanimous, **3** stopped without
-unanimity (artifacts are still written), **1** error.
-
-## What to tell the user
-
-Report the result, not the machinery:
-
-1. the final answer,
-2. the score trajectory in one line — e.g. `7.4 → 8.1 → 8.6, worst judge 9/10`,
-3. whether the council reached unanimity or plateaued, and the leader's model,
-4. the estimated cost and the artifact path.
-
-Do not paste the whole report unless asked; point at `report.md`.
-
-## How the bench is chosen
-
-`council roster` intersects what this container can actually call
-(`opencode models`, which follows auth) with the advertised prices on
-models.dev. It keeps models that are free or at/below `--ceiling` blended
-$/Mtok, prefers free, and takes **one per family** so five judges are five
-different opinions rather than five checkpoints of one model. The pick is cached
-for 12 hours in `~/.config/council/roster.json`.
-
-**Two fixed rules override the ranking:**
-
-- **Always on the bench:** `opencode-go/glm-5.3-flash`,
-  `opencode-go/deepseek-v4.1-flash` and `opencode-go/mimo-v2.6-flash`, whenever
-  they are callable — even above the price ceiling.
-- **Never on the bench:** any model whose id or family contains
-  `contributor` (the free `*-contributor*` and `muse-spark-*-contributor`
-  models). This exclusion is absolute.
-
-Override the pinned trio with `COUNCIL_PINNED=provider/model,...` if it ever
-needs to change.
-
-Defaults: provider `opencode-go`, ceiling `$0.60` blended, five members.
-Override with `--ceiling`, `--count`, `--free-only`, or
-`COUNCIL_PROVIDERS=opencode-go,github-copilot`.
-
-If the roster shrinks below three usable models the run refuses to start — a
-one- or two-judge "council" is worse than no council. Run `council roster
---check` to find out which models are actually answering.
-
-## Reading the result honestly
-
-- These are cheap models. Their grades are **relative**, not absolute — a 9 from
-  this bench does not mean a 9 from a frontier model. Use the council to find
-  and fix weaknesses, not to certify quality.
-- Unanimity at 9/10 is hard for a weak bench; a plateau at 8/10 with consistent
-  criticism is often the honest answer. Say so rather than rounding up.
-- The artifact directory keeps every round's answers, grades and scores, so a
-  disputed call can be audited: `.council/<timestamp>-<slug>/round-N/`.
-- Cost is an **estimate** computed from character counts and list prices, not a
-  bill. It is there to prove the run was cheap, not to be exact.
+Do not let repeated reviews result in scope creep. It is your job to fight to
+keep scope limited.
