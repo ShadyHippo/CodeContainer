@@ -158,6 +158,10 @@ def measure_rate(path: str, window: float = 8.0) -> float | None:
 
     Soft-telecined DVDs declare 29.97 while carrying 23.976 frames. Trusting
     the header produces files whose metadata lies about the cadence.
+
+    Divide by the media time ffmpeg actually decoded, not by `window`: a file
+    shorter than the window would otherwise report frames/window (a 3 s clip
+    reads as 9 fps) and both the rate fix and the audit would act on it.
     """
     proc = run([
         which("ffmpeg"), "-hide_banner", "-nostdin", "-v", "info",
@@ -167,7 +171,14 @@ def measure_rate(path: str, window: float = 8.0) -> float | None:
     if not counts:
         return None
     frames = int(counts[-1])
-    return frames / window if frames else None
+    times = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr)
+    seconds = window
+    if times:
+        hours, minutes, secs = times[-1]
+        seconds = int(hours) * 3600 + int(minutes) * 60 + float(secs)
+    if not frames or seconds <= 0:
+        return None
+    return frames / seconds
 
 
 def stream_kind(stream: dict) -> str:
@@ -458,12 +469,17 @@ def build_encode_command(
                 # efficiency knob that matters.
                 cmd += ["-blbrc", "1"]
             if ten_bit:
-                cmd += ["-profile", "main"]
+                cmd += ["-profile:v", "main"]
         elif encoder == "svtav1":
-            chain = video_filters + ["format=yuv420p"]
+            # 10-bit is the fallback ladder's banding defence too; SVT-AV1
+            # honours it through the pixel format.
+            pixel = "yuv420p10le" if ten_bit else "yuv420p"
+            chain = video_filters + [f"format={pixel}"]
             cmd += ["-vf", ",".join(chain)]
             cmd += ["-c:v", "libsvtav1", "-crf", str(quality),
                     "-preset", preset or "6"]
+            if ten_bit:
+                cmd += ["-profile:v", "main"]
         elif encoder == "x265":
             chain = video_filters + ["format=yuv420p"]
             cmd += ["-vf", ",".join(chain)]
@@ -549,6 +565,10 @@ def cmd_encode(args: argparse.Namespace) -> int:
         # classification while copying would make the audit compare against a
         # chain the file never went through.
         die(f"--remux cannot undo {action}; pass --action none to copy as-is")
+    if args.remux:
+        # A copy cannot retime; `-r` on a copied stream only rewrites the
+        # declared rate, which would make the container lie about its cadence.
+        rate = None
 
     metadata: dict[str, str] = {}
     for item in args.meta or []:
@@ -890,15 +910,19 @@ def cmd_audit(args: argparse.Namespace) -> int:
             f"(tolerance {tolerance})")
 
     # --- fps ----------------------------------------------------------------
+    # measure_rate counts whole frames in a fixed window, so it is quantised to
+    # 1/window fps (0.125 at 8 s). A 0.02 tolerance is finer than the
+    # measurement and fails good files on a one-frame difference; 0.2 still
+    # separates 23.976 from 25 and 29.97.
     if not src_fps or not out_fps:
         metrics["fps_check"] = "skipped (source or output reports no frame rate)"
     elif action in ("ivtc", "ivtc_hybrid"):
         factor = 0.8 if 29.0 <= src_fps <= 30.5 else 1.0
-        if abs(out_fps - src_fps * factor) > 0.05:
+        if abs(out_fps - src_fps * factor) > 0.2:
             reasons.append(
                 f"IVTC on a {src_fps:.3f} fps source should give "
                 f"{src_fps * factor:.3f} fps, output is {out_fps:.3f}")
-    elif abs(out_fps - src_fps) > 0.02:
+    elif abs(out_fps - src_fps) > 0.2:
         reasons.append(f"fps {out_fps:.3f} != source {src_fps:.3f}")
 
     # --- geometry -----------------------------------------------------------

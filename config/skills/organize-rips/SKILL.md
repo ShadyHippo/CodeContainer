@@ -230,7 +230,7 @@ else is guesswork.
 | diagnosis | treatment |
 |---|---|
 | progressive, clean | no video filter; encode as-is |
-| 29.97 declaring 23.98 (soft telecine) | pass through at 23.976, `-r 24000/1001 -fps_mode cfr` |
+| soft telecine: 23.98 frames carried under a 29.97 header | normalise the output to 23.976 CFR (the encoder does this when the decoded rate disagrees with the header) |
 | hard telecine (duplicates present) | `fieldmatch` + `decimate` (IVTC) |
 | true interlaced video | `bwdif=deint=all` (flags lie; process every frame) |
 | hybrid film/video | `fieldmatch`, then `yadif=deint=interlaced`, then `decimate` |
@@ -331,7 +331,10 @@ pillarboxing, and extras that are themselves interlaced.
 | D | `svtav1` preset 6 CRF 20, then 18 (when hardware cannot clear the bar) |
 
 **Acceptance:** VMAF ≥ 96 and p1 ≥ 92; no banding visible on a zoomed gradient
-frame; no new blocking or ringing; interlace fully resolved. Butteraugli around
+frame; no new blocking or ringing; interlace fully resolved. `discforge-banding`
+is available for a second opinion, but its default tolerance is not calibrated:
+a visually transparent lossy encode still scores well above it, so do not use
+its exit code as a gate. Judge banding by eye on the zoomed frame; Butteraugli around
 1.7–2.0 is **normal for grainy DVD and is not a failure** — the metric is
 penalising removal of the source's own noise, which is wanted here. Do not
 chase 1.5 on DVD; chase the artifacts instead.

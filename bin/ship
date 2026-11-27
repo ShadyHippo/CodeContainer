@@ -12,6 +12,12 @@
 # reads that log.
 set -euo pipefail
 
+# The entrypoint sets umask 0000 so shared output is movable by other
+# containers. Ship's own artifacts (build log, pending marker, deploy log) are
+# state, not handoff: keep them root-only-ish, and hand the build the ordinary
+# 0022 so image layers are not born world-writable.
+umask 0022
+
 # Resolve the repo from the script's own location when it lives in the
 # checkout (./bin/ship), and fall back to the canonical path when it is the
 # installed copy in /usr/local/bin, where ../ is not a git repository.

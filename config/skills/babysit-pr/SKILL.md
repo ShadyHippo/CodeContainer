@@ -38,8 +38,8 @@ branch conflicts.
 ### Everywhere else: `pr-wait`
 
 Wait with `pr-wait` — installed on PATH in this container at
-`/usr/local/bin/pr-wait`; elsewhere use `scripts/pr-wait` from this skill's
-directory (use its absolute path).
+`/usr/local/bin/pr-wait`; elsewhere in the repo it is `bin/pr-wait` (use its
+absolute path).
 
 ```bash
 pr-wait <pr> [--repo owner/name] [--until ready|green|any-change]
@@ -47,7 +47,9 @@ pr-wait <pr> [--repo owner/name] [--until ready|green|any-change]
 
 It prints one line per real event. It exits 0 when the `--until` condition
 is met or the PR merges, 1 when it needs you (a required check failed, conflicts,
-unresolved threads, PR closed), and 2 on bad input.
+unresolved threads, PR closed, no check ever registered, a gate that never
+started for 45 minutes, no review-bot verdict after 15 minutes, or three hours
+without a conclusion), and 2 on bad input.
 
 - `ready` (default): required checks green, Greptile or Macroscope reviewed the
   head, and no unresolved threads. Use this to babysit.
@@ -69,10 +71,11 @@ message. Never post or say "still waiting".
 
 ## GitHub rate limits
 
-`gh pr create`, `gh pr view`, and `gh pr checks` use GraphQL. When GraphQL is
-used up, the REST limit is separate and usually still has room. Use
-`gh api repos/<owner>/<repo>/pulls/<n>` to read a PR, and
-`gh api repos/<owner>/<repo>/commits/<sha>/check-runs` for checks.
+`gh pr checks` and `gh pr view` read through GraphQL; `pr-wait` itself avoids
+`gh pr checks` entirely (the image's gh 2.46 has no `--json`) and reads
+`gh api repos/<owner>/<repo>/commits/<sha>/check-runs` instead. When GraphQL is
+used up, the REST limit is separate and usually still has room, so prefer
+`gh api repos/<owner>/<repo>/pulls/<n>` for reads.
 
 ## Reviews
 

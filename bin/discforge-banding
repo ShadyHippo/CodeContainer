@@ -40,15 +40,25 @@ def bootstrap() -> None:
     except ImportError:
         pass
     python = VENV / "bin" / "python"
-    if not python.exists():
-        print(f"banding: creating {VENV} with numpy (one-time)", file=sys.stderr)
-        subprocess.run(["uv", "venv", str(VENV)], check=True)
-        subprocess.run(["uv", "pip", "install", "--python", str(python), "numpy"],
-                       check=True)
+    try:
+        if not python.exists():
+            print(f"banding: creating {VENV} with numpy (one-time)", file=sys.stderr)
+            subprocess.run(["uv", "venv", str(VENV)], check=True)
+        if subprocess.run([str(python), "-c", "import numpy"],
+                          capture_output=True).returncode != 0:
+            print("banding: installing numpy into the venv (one-time)", file=sys.stderr)
+            subprocess.run(["uv", "pip", "install", "--python", str(python), "numpy"],
+                           check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        # A broken toolchain is not a banding verdict. Exit 2 (error), never 1
+        # (banding increased), so a wrapper cannot mistake it for a failed file.
+        print(f"banding: cannot bootstrap numpy ({error}); install uv and retry",
+              file=sys.stderr)
+        sys.exit(2)
     os.execv(str(python), [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
-def probe(path: str) -> tuple[int, int, float]:
+def probe(path: str) -> tuple[int, int]:
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
          "-show_entries", "stream=width,height", "-of", "csv=p=0", path],
@@ -111,13 +121,20 @@ def main(argv: list[str] | None = None) -> int:
     b = reader(args.out, w, h, args.step)
 
     scores: list[tuple[int, float, float]] = []  # (frame, score, smooth_fraction)
+    counts = {"src": 0, "out": 0}
     idx = 0
     try:
         while True:
             fa = read_frame(a, size)
             fb = read_frame(b, size)
-            if fa is None or fb is None:
+            if fa is not None:
+                counts["src"] += 1
+            if fb is not None:
+                counts["out"] += 1
+            if fa is None and fb is None:
                 break
+            if fa is None or fb is None:
+                continue  # drain the longer stream so the counts are real
             s = np.frombuffer(fa, dtype=np.uint8).reshape(h, w).astype(np.int16)
             o = np.frombuffer(fb, dtype=np.uint8).reshape(h, w).astype(np.int16)
 
@@ -147,6 +164,17 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             p.kill()
             p.wait()
+
+    # Index pairing only means anything at the same cadence. An IVTC'd output
+    # has 0.8x the frames of its hard-telecined source, and comparing those
+    # pairs by index reports "banding" that is really a time offset - a false
+    # verdict, which for this tool is worse than no verdict.
+    if counts["src"] and counts["out"]:
+        ratio = counts["src"] / counts["out"]
+        if abs(ratio - 1) > 0.01:
+            print(f"banding: frame counts differ ({counts['src']} vs {counts['out']}, "
+                  f"{ratio:.3f}x); compare same-cadence files", file=sys.stderr)
+            return 2
 
     n = len(scores)
     if n == 0:
@@ -179,4 +207,10 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     bootstrap()
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except BaseException as error:  # noqa: BLE001 - exit 1 means a verdict
+        print(f"banding: {type(error).__name__}: {error}", file=sys.stderr)
+        sys.exit(2)

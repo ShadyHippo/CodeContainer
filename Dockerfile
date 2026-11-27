@@ -29,7 +29,11 @@ RUN set -eux; \
     ARCH="$(dpkg --print-architecture)"; \
     case "$ARCH" in amd64) GARCH=amd64 ;; arm64) GARCH=arm64 ;; *) exit 1 ;; esac; \
     ver="${GO_VERSION}"; \
-    if [ "$ver" = "latest" ]; then ver="$(curl -fsSL 'https://go.dev/VERSION?m=text' | head -n1)"; fi; \
+    if [ "$ver" = "latest" ]; then \
+      curl -fsSLo /tmp/gover 'https://go.dev/VERSION?m=text'; \
+      ver="$(head -n1 /tmp/gover)"; \
+      rm -f /tmp/gover; \
+    fi; \
     curl -fsSLo /tmp/go.tgz "https://go.dev/dl/${ver}.linux-${GARCH}.tar.gz"; \
     tar -C /usr/local -xzf /tmp/go.tgz; \
     rm -f /tmp/go.tgz; \
@@ -223,7 +227,9 @@ RUN set -eux; \
       *) echo "unsupported arch: $ARCH" >&2; exit 1 ;; \
     esac; \
     DIST="https://nodejs.org/dist/latest-v${NODE_MAJOR}.x"; \
-    FILE="$(curl -fsSL "$DIST/" | grep -oE "node-v[0-9]+\.[0-9]+\.[0-9]+-linux-${NARCH}\.tar\.xz" | head -n1)"; \
+    curl -fsSLo /tmp/nodelist "$DIST/"; \
+    FILE="$(grep -m1 -oE "node-v[0-9]+\.[0-9]+\.[0-9]+-linux-${NARCH}\.tar\.xz" /tmp/nodelist)"; \
+    rm -f /tmp/nodelist; \
     curl -fsSLo /tmp/node.tar.xz "$DIST/$FILE"; \
     tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
         --exclude=CHANGELOG.md --exclude=LICENSE --exclude=README.md; \
@@ -366,8 +372,12 @@ COPY bin/discforge /usr/local/bin/discforge
 
 RUN set -eux; \
     chmod 0755 /usr/local/bin/preview /usr/local/bin/agent-notes /usr/local/bin/tooling /usr/local/bin/pair /usr/local/bin/chromium /usr/local/bin/ship /usr/local/bin/council /usr/local/bin/pr-wait /usr/local/bin/discforge /usr/local/bin/ffmpeg-vmaf; \
+    python3 -c "import ast,sys; [ast.parse(open(p).read(), p) for p in sys.argv[1:]]" \
+      /usr/local/bin/pr-wait /usr/local/bin/discforge; \
     ldconfig; \
-    ffmpeg-vmaf -hide_banner -filters | grep -q libvmaf; \
+    ffmpeg-vmaf -hide_banner -filters > /tmp/vmaf-filters.txt; \
+    grep -q libvmaf /tmp/vmaf-filters.txt; \
+    rm -f /tmp/vmaf-filters.txt; \
     echo '--- final layout: rpath, soname and model path as discforge probes them ---'; \
     ffmpeg-vmaf -v error -f lavfi -i "testsrc2=size=160x120:rate=5:duration=1" \
       -c:v mpeg4 -q:v 2 /tmp/fv-ref.mkv; \

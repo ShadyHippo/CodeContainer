@@ -21,6 +21,10 @@ Projects/
 .cache/
 /run/
 
+# Machine-local OpenCode skills. Never committed; the path is deliberately
+# generic so nothing about the contents is revealed in this file.
+.opencode/skills/local/
+
 # ---------------------------------------------------------------------------
 # Build output
 # ---------------------------------------------------------------------------

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# council - put a task in front of five too-cheap-to-meter models, have them
-# grade each other, and hill-climb until every judge is happy.
+# council - run one task past a cheap model bench, have them grade each other,
+# and hill-climb until every judge is happy.
+#
+# This is the standalone engine. The `council` skill drives review rounds
+# directly as subagents (three fixed seats) and no longer calls this; the CLI
+# stays for one-off runs and for the artifacts it writes under .council/.
 #
 # The engine lives with the skill so the code and its instructions cannot drift
 # apart. COUNCIL_LIB overrides the path; otherwise fall back to the repo copy,

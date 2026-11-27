@@ -177,6 +177,11 @@ irreplaceable data.
 - **One host path for your code, read/write:** `/root/Projects`. State and
   cache bind mounts are operational (config, t3code, local, caches, scratch) and
   do not expose any other host data.
+- **State files are world-writable on the host.** The default `UMASK=0000`
+  applies to everything the container writes, including the state bind mounts;
+  `/root` itself is `700`, so no other uid can traverse to them, and sshd
+  forces `0700`/`0600`. If you keep a credential in one of those mounts (for
+  example `~/.config/discforge/tmdb_token`), `chmod 600` it.
 - **No Docker socket, no DinD.** The container cannot create, start, stop or
   even see other containers. It *can* build and push images with `buildah`,
   which needs no daemon — so you get image building without handing over
@@ -248,6 +253,7 @@ Key settings:
 | `PREVIEW_HOST`         | address or name used for demo links. Set it to the container's own LAN address (ipvlan/macvlan) or a name that resolves to it; if unset, `preview` detects the container's default-route address |
 | `GH_TOKEN`             | GitHub PAT for `gh` and git push over HTTPS          |
 | `SCRATCH_WIPE_ON_START`| wipe `/tmp` on start (default `1`)                   |
+| `DISCFORGE_WORK`       | encoder scratch for disc rips: a pool with room for two copies of the biggest title. Never `/tmp` (wiped on start) |
 | `UMASK`                | umask for everything the container writes (default `0000` → dirs `777`, files `666`, so a sibling `nobody:users` container can move them; set `0022` for root-only output) |
 | `T3_CHANNEL`           | runtime T3 Code channel override: empty (baked build), `latest` (stable), `nightly`, or a pinned version (e.g. `0.1.0`). Switches without an image rebuild |
 | `T3_VERSION`           | build arg for the T3 Code version baked into the image (default `latest` = stable). Set to `nightly` for nightly builds |
@@ -403,39 +409,34 @@ answerable at a glance.
 
 ### Asking the council: the `council` skill
 
-Some work wants four more opinions rather than one strong one — launch copy, a
-plan, a review, a trade-off call. Agents get a `council` skill for that, built to
-be too cheap to think about: it discovers what this container can actually call
-(`opencode models`) and intersects that with models.dev prices, keeping free or
-near-free models, **one per family**, five in all.
+Some work wants more opinions rather than one strong one — launch copy, a plan,
+a review, a trade-off call. Agents get a `council` skill for that: three fixed
+seats, one per model family —
 
-```bash
-council roster                     # who's on the bench, and what they cost
-council roster --check             # canary each pick, drop anything that can't answer
-council run "Write the launch post for X"
-council run "Review this plan" --file plan.md --threshold 8 --rounds 3
-```
+| Seat | Model |
+| --- | --- |
+| 1 | GLM 5.3 Flash |
+| 2 | DeepSeek V4.1 Flash |
+| 3 | MiMo v2.6 Flash |
 
-Every member answers independently, then every member grades every answer
-blind — self-scores excluded, labels shuffled. If a judge is below the bar, the
-harshest critic rewrites the leader from the collected criticisms and the
-council grades incumbent vs challenger blind, keeping only a real improvement.
-It stops on unanimity, a plateau, the round limit, or the cost guard
-(`--max-cost`, default $0.50 estimated).
+The members are free or near-free, so a long loop costs pennies and there is no
+spend cap. A round is one review per seat: each scores the work out of 10 with
+the findings behind it. The agent fixes what is real, then asks for a fresh
+review. The loop stops when every member scores 9/10 or better, or two rounds
+in a row bring no improvement — a plateau is reported honestly, not rounded up.
 
-Artifacts land in `.council/<timestamp>-<slug>/`: every round's answers, grades
-and scores, plus `final.md` and `report.md`. A full run has cost a fraction of a
-cent. Exit `0` is unanimous, `3` is "stopped short" (answer and criticism are
-still written), `1` is "could not run".
+Members run as subagents on this agent's own provider, and review members are
+read-only. The bench is fixed on purpose: three seats are three opinions, not
+three checkpoints of one model. `send-it` requires a council pass before the
+commit; `prep-it` runs the same preparation and stops for your review.
 
-The bench is discovered, not hardcoded: `opencode models` says what is callable,
-models.dev says what it costs. Two rules are fixed regardless of price —
-**GLM 5.3 Flash, DeepSeek V4.1 Flash and MiMo v2.6 Flash are always included**,
-and **contributor models are never used**.
+The `council` CLI (`council roster`, `council run ...`) is still installed and
+works, but the skill no longer drives it: it discovers its own roster and
+applies its own (now optional) cost guard, so a CLI run is not the same bench a
+council review uses.
 
 The bench is cheap, so agreement is a weak signal: good for finding flaws, not
-for certifying quality. That caveat is in the skill, along with "do not council
-code that will run".
+for certifying quality. That caveat is in the skill.
 
 ## Pairing a device
 
@@ -566,7 +567,7 @@ Ubuntu 26.04 LTS. Roughly 5.9 GB unpacked.
 | Disc rips   | `discforge` — probe, interlace classification, encode, and an audit gate (VMAF/fps/tracks/interlace) for turning ARM rips into a Jellyfin library. See the `organize-rips` skill. |
 | Build/push  | `buildah` — daemonless image builds and pushes. **No docker socket, ever.** Needs `security_opt: seccomp=unconfined`. |
 | LSPs        | rust-analyzer, gopls, clangd, lua-language-server, typescript-language-server, pyright, bash/yaml/json/html/css/tailwind/dockerfile |
-| CLI         | git + delta, gh, ripgrep, fd, fzf, bat, jq, tmux, lazygit-adjacent tooling, shellcheck, shfmt, `council` (five-model cheap-review loop) |
+| CLI         | git + delta, gh, ripgrep, fd, fzf, bat, jq, tmux, lazygit-adjacent tooling, shellcheck, shfmt, `council` (legacy cheap-review CLI; the skill drives the loop) |
 
 Python is locked to venvs (`PIP_REQUIRE_VIRTUALENV=1`) — a bare `pip install`
 fails on purpose. Use `uv venv` or `python3 -m venv`.

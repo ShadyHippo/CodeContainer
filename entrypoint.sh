@@ -10,7 +10,14 @@ set -euo pipefail
 # umask 0000 makes new directories 0777 and new files 0666, which is the
 # convention for a shared NAS handoff folder. Set UMASK=0022 to restore the old
 # root-only behaviour.
-umask "${UMASK:-0000}"
+case "${UMASK:-0000}" in
+  [0-7]|[0-7][0-7]|[0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) umask "${UMASK:-0000}" ;;
+  *)
+    printf '[entrypoint] UMASK must be octal (e.g. 0000 or 0022), got %s; using 0000\n' \
+      "${UMASK}" >&2
+    umask 0000
+    ;;
+esac
 
 T3_HOST="${T3_HOST:-0.0.0.0}"
 T3_PORT="${T3_PORT:-3773}"
@@ -36,7 +43,8 @@ SSH_AUTHORIZED_KEYS_FILE="${SSH_AUTHORIZED_KEYS_FILE:-/secrets/authorized_keys}"
 
 # The one host path the container may touch. Everything else is container-local.
 export T3CODE_HOME PROJECTS_DIR
-mkdir -p "$PROJECTS_DIR" "$T3CODE_HOME" "${GOPATH:-/root/go}" "${CARGO_HOME:-/usr/local/cargo}"
+mkdir -p "$PROJECTS_DIR" "$T3CODE_HOME"
+install -d -m 0755 "${GOPATH:-/root/go}" "${CARGO_HOME:-/usr/local/cargo}"
 
 # --- scratch hygiene ----------------------------------------------------------
 # /tmp is expected to be a bind mount to a host scratch dir (compose.yaml) so
@@ -172,6 +180,24 @@ seed_skills() {
         echo "[entrypoint] refreshed skill -> $dst"
       fi
     done
+    # A skill this image no longer ships (renamed or removed) must not linger:
+    # a box seeded from the previous image keeps full-send next to send-it.
+    # Delete only the copy that is still ours (its hash matches its stamp).
+    for d in "$dstroot"/*/; do
+      [ -d "$d" ] || continue
+      name="$(basename "$d")"
+      [ -d "$src/$name" ] && continue
+      dst="$dstroot/$name/SKILL.md"
+      [ -f "$dst" ] || continue
+      stamp="$stampdir/skill-$(printf '%s' "$dst" | tr '/' '-').sha"
+      [ -f "$stamp" ] || continue
+      if [ "$(sha256sum "$dst" | cut -d' ' -f1)" = "$(cat "$stamp")" ]; then
+        rm -f "$dst"
+        rmdir "$d" 2>/dev/null || true
+        rm -f "$stamp"
+        echo "[entrypoint] pruned removed skill -> $dst"
+      fi
+    done
   done
 }
 seed_skills
@@ -265,8 +291,7 @@ print_pairing() {
   fi
 
   # wait for the server to answer before asking it anything
-  local i
-  for i in $(seq 1 90); do
+  for _ in $(seq 1 90); do
     (exec 3<>"/dev/tcp/127.0.0.1/${T3_PORT}") 2>/dev/null && break
     sleep 1
   done

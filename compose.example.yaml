@@ -90,6 +90,9 @@ services:
       RIPS_IN: "/mnt/rips"
       LIB_TV: "/mnt/library/tv"
       LIB_MOVIES: "/mnt/library/movies"
+      # Encoder scratch: a pool with room for two copies of the biggest title.
+      # Never the array (parity on every write) and never /tmp (wiped on start).
+      DISCFORGE_WORK: "/mnt/scratch/discforge"
       # TMDB token, either a v3 key or a v4 read token. Leave this empty and
       # use ~/.config/discforge/tmdb_token instead (bind-mounted, never in git);
       # anything set here is visible in `docker inspect`. Setting it here is
@@ -165,6 +168,7 @@ services:
       # - "/mnt/user/rips:/mnt/rips:ro"
       # - "/mnt/user/media/tv:/mnt/library/tv"
       # - "/mnt/user/media/movies:/mnt/library/movies"
+      # - "/mnt/user/scratch/discforge:/mnt/scratch/discforge"
 
       # -----------------------------------------------------------------------
       # EDIT ME -- state + caches as bind mounts (no named volumes).

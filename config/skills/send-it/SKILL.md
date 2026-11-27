@@ -54,9 +54,16 @@ Check specifically:
 Then run the project's own checks. For shell and image work in this repo:
 
 ```bash
-bash -n entrypoint.sh bin/* scripts/*.sh
-shellcheck entrypoint.sh bin/* scripts/*.sh
+bash -n entrypoint.sh bin/agent-notes bin/chromium bin/council bin/pair \
+  bin/preview bin/ship bin/tooling scripts/*.sh
+shellcheck -S warning entrypoint.sh bin/agent-notes bin/chromium bin/council bin/pair \
+  bin/preview bin/ship bin/tooling scripts/*.sh
+python3 -c "import ast,sys; [ast.parse(open(p).read(), p) for p in sys.argv[1:]]" \
+  bin/pr-wait bin/discforge bin/discforge-banding
 ```
+
+`bin/` also holds Python; the explicit list keeps the shell checks from
+choking on it.
 
 For a Dockerfile change: the new layer is ordered so it does not invalidate the
 expensive layers above it, and nothing secret is baked in.
