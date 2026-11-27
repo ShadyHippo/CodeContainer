@@ -36,6 +36,58 @@ batch, and do not ask what quality means.
 If two instructions ever conflict, quality wins, then scope (do only what was
 asked), then size.
 
+## 0. Batch invariants (read before you start)
+
+These are standing rules, not advice — every one has already cost a real batch
+hours when skipped. They are design constraints for the batch, to be built in
+when the runner is written, not checked afterwards.
+
+- **Every title earns its own evidence.** A class ladder is a starting guess
+  for a bracket, never a licence to skip one. No title enters the queue as
+  "planned" without its own bracket result, or a recorded reuse justified by
+  shared-master evidence: same disc or encode generation, matching runtime and
+  chapter structure, plus a short confirmation sample that passes. "Same codec
+  and resolution" is not evidence.
+- **No retry without a cause.** Classify every rejection as structural,
+  quality, tooling or infrastructure before retrying. Only quality failures
+  walk the CRF ladder (§5).
+- **State is written before the side effect it describes, owned by one
+  writer, and reconciled against the filesystem on every start and
+  supervision tick.** Workers report; they do not persist. A file with no
+  record and a record with no file are both errors.
+- **Park superseded work; never delete it.** A retry ladder must never be able
+  to destroy a better previous attempt. Rename with its parameters and resume
+  from the best attempt already made.
+- **One gate, one module, one version.** Acceptance logic lives in exactly one
+  place, imported by every runner. Every worker stamps the version of the gate *and of its own
+  runner code*. Any patch — gate or runner — invalidates every worker still
+  holding the old code, until each reports the new version.
+- **DONE means verified on disk.** Not "no process running", not "queue
+  empty" — every output present, sized, audited, placed, and counted against
+  the plan.
+- **The monitor is external and cannot switch itself off** except on a
+  verified completion condition. It reports completion age, disk free, and a
+  PROBLEM state when work is being consumed without completions **or free
+  space is below the §5 reserve**. Progress is
+  reported as plan-minus-done and percent of source over elapsed time — never
+  an ETA derived from byte offsets or instantaneous rate, which swing wildly.
+  Every quantity carries its unit in its name — completion age in minutes,
+  disk free in GiB — and the status command's exit status is read from the
+  command itself (run it unpiped, or under `set -o pipefail`), never from a
+  `| tail` or `| tee` member. Every detector has a known-good and a known-bad
+  test input: a stall detector shown a real stall, a crash-loop detector shown
+  one stale and one fresh traceback; a detector never tested against a
+  known-bad input is not a detector, and the stall test counts only encoder
+  processes (`-c:v …`), never the audit's own decodes — and a stall is
+  reported only when **neither** a real encoder nor an audit is running; a
+  running audit is progress, not a stall. It counts only evidence
+  newer than the current attempt: a traceback from a previous run is not a
+  current failure, and a log older than the attempt is not a signal. **While
+  any job over an hour runs, post a thread update every 20 minutes**, with
+  the fields listed in §5; never go quiet while debugging.
+- **Scratch and build space are budgeted before the first encode and
+  reclaimed continuously.** Free space is a gate, not a statistic (§5).
+
 ## Scope
 
 - Work on the series/films the user names. If they give a path, use it. If not,
@@ -46,14 +98,20 @@ asked), then size.
 - Ask (§9) only when a decision would destroy data or when two plausible
   interpretations exist and both are expensive.
 
-## 0. Invariants
+## 0.1 Invariants
 
 - **Input is read-only.** Never write, move, rename or delete under it.
 - **Never delete sources**, even after a successful encode.
 - Encode into `$DISCFORGE_WORK` (fast pool). Only finished, audited files move
   to the handoff/library (`$LIB_TV`, `$LIB_MOVIES`). No intermediates, `.part`
   files, sidecars or reports on the array — it is parity-protected and small.
-- **Atomic output**: encode to a work file, audit it, then move.
+- **Atomic output.** Encode into `$DISCFORGE_WORK`, audit there, then stage
+  the finished file as `.<name>.tmp.mkv` **in the destination directory** and
+  `mv` it into place — a `mv` is only atomic within one filesystem, and a
+  cross-mount move is a copy that a crash can leave half-written in the
+  library. The staged temp file is the **only** intermediate permitted on the
+  array: it is counted in §5's free-space gate and reaped by the supervisor
+  sweep if orphaned. No sidecars, reports or `.part` files on the array.
 - **Resumable**: every output has a `.job.json` sidecar with the source
   fingerprint, filters, encoder and quality. Skip titles whose sidecar shows a
   passing audit.
@@ -91,8 +149,19 @@ Interpretation that saves time:
   is inside. Rip tools routinely stash the real episodes there.
 - Duplicated content across a disc is common: play-alls, alternate cuts,
   duplicated title sets.
+- Looping menu and intro clips (seconds long, no dialogue) are reported and
+  deliberately not placed in the library.
 - If a season looks like it is missing episodes, they are probably inside a
   play-all — check chapter counts before assuming loss.
+
+**Identity and provenance**
+
+Match titles by structure before name: runtime within tolerance, chapter
+count and chapter start times, frame count at a shared rate, stream
+inventory, and scene-change timing where available. Filenames, folder names
+and disc labels are hints, corroborated last. Record the evidence used for
+every match in the plan — it is the same evidence a later merge or
+alternate-cut decision needs (see the merge-audio-tracks skill).
 
 ## 2. Diagnose the source
 
@@ -197,16 +266,40 @@ looks unlike the last one, diagnose it again instead of reusing the setting.
 
 1. **Classify** the source: DVD / Blu-ray / UHD; film or video; clean or noisy;
    animation or live action; SDR or HDR.
-2. **Sample** 2–4 minutes from the middle (skip logos, recaps, credits).
+2. **Sample every title.** 2–4 minutes from the middle (skip logos, recaps,
+   credits), plus the 20 seconds that look worst for this source — darkest,
+   grainiest, most gradient-heavy, most motion. One sample is a bracket for
+   one title, not for a series.
 3. **Bracket** three or four candidates from the class ladder below, hardware
-   first.
-4. **Score** each: structural audit, VMAF, butteraugli, and eyeball the worst
-   frames at 1:1 and zoomed.
-5. **Apply the acceptance rule** for that class (§4.6), not a universal number.
-6. **Pick the smallest passing candidate with margin**, and record encoder,
-   quality, filters and the reason in the sidecar and the batch report.
-7. **Reuse** that setting for titles of the same class from the same
-   master/season. **Re-bracket** when the disc changes character.
+   first. The ladder is a floor and a starting point, never a verdict: if no
+   candidate clears the bar, extend it downward in equal steps (and across
+   both encoders, §4.6) until one passes with margin, the file stops getting
+   smaller, or the encode exceeds the source — a hard title costs a deeper
+   bracket, not a quarantine.
+4. **Score** each: structural audit, VMAF, worst frames by eye at 1:1 and
+   zoomed, butteraugli last as a tiebreaker (order per B.1).
+5. **Responsiveness check before acting on a sub-score failure.** Push quality
+   a meaningful step and re-measure. If the failing statistic does not move,
+   it is a measurement artefact of the content (near-black frames, static
+   holds, flat gradients), not a bitrate deficit — accept with a recorded
+   exception naming the worst frames inspected at 1:1, or fix the
+   measurement. Never inflate the file to chase a number that does not
+   respond. Any other anomalous verdict — an absurd score, a freeze flag, a
+   missing metric — is worked through the detector adjudication table (§6)
+   before another encode starts.
+6. **Compare candidates at equal bitrate** before judging efficiency — a
+   hardware "quality 22" can outscore software purely by spending 50% more
+   bits; normalise by size, then re-rank. **Apply the acceptance rule** for
+   that class (§4.2–4.4), not a universal number, and **pick the smallest
+   passing candidate with margin**. Record
+   encoder, quality, filters and the reason in the sidecar and the batch
+   report.
+7. **Reuse only with evidence.** A setting may be reused for another title
+   only with positive evidence of the same master and the same character:
+   same disc/encode generation, matching runtime and chapter structure, and a
+   short confirmation sample that passes. "Same codec and resolution" is not
+   evidence. If in doubt, spend the sample time. **Re-bracket** when the disc
+   changes character.
 
 ```bash
 # candidates for one class; swap the ladder per §4.2–4.4
@@ -308,7 +401,7 @@ Typical outcome: 1.5–2.5× smaller.
 **Fallback ladder:** hardware at the ladder's quality → hardware one step higher
 → software at matched quality → remux. Record which rung you used and why.
 
-## 5. Encode
+## 5. Run the batch
 
 ```bash
 discforge encode "$src" "$WORK/build/$name.mkv" \
@@ -321,11 +414,104 @@ discforge encode "$src" "$WORK/build/$name.mkv" \
 - `--action auto` classifies and refuses on ambiguity; pass the action
   explicitly once you have diagnosed the title.
 - One hardware encode at a time; the VAAPI engine is shared.
-- Watch the first title of a batch end to end before launching hundreds.
+- Watch the first title of a batch end to end before launching hundreds — and
+  watch one title end to end again after any patch to a runner, the gate, or
+  shared logic — a runner-local edit is the patch most likely to break the
+  cycle it just changed.
+
+Orchestration rules — design them into the runner; bolting them on later is
+how they get skipped:
+
+- **Persist before you act.** Write the attempt record atomically
+  (write-temp + rename), then encode. Stamp each attempt with an id; discard
+  late reports from superseded attempts.
+- **Reconcile plan, state and disk on start.** Any disagreement is an
+  incident to resolve explicitly.
+- **Park, don't delete.** Superseded outputs become `<name>.<param>.mkv` and
+  are resumed from, lowest quality already attempted first.
+- **Failure taxonomy before retry.** Structural failures (cadence, geometry,
+  duration, stream loss, container) switch treatment along a declared
+  escalation path **one step at a time** (e.g. telecine removal →
+  hybrid → full deinterlace), then quarantine; they never consume the quality
+  ladder.
+  Quality failures walk the ladder — and there is no bottom rung: if every
+  candidate in §4.2–4.4 fails and the responsiveness check (§4.1 step 5)
+  shows the score is real, extend the ladder downward before a title is ever
+  quarantined on quality; "bounded attempts" applies only after the ladder
+  has been extended. Tooling failures retry only after the
+  tool is fixed. Infrastructure failures (disk, permissions, worker death)
+  never count as title failures.
+- **Bounded attempts.** For quality failures the bound is one attempt per
+  distinct ladder rung; for structural failures, one per escalation step. On
+  exhaustion of the extended ladder, quarantine with the audit JSON and say
+  so in the report.
+- **Worker epochs.** Every worker reports the version of the gate *and of its
+  own runner code*; the orchestrator rejects results from any version it no
+  longer accepts, and a patch to either is not done until all workers report
+  the new version.
+- **Disk is a gate.** Model the working set before starting: peak concurrent
+  jobs × per-job scratch (a full-length VMAF reference can be tens of GiB)
+  plus build outputs awaiting placement, plus the staged
+  `.<name>.tmp.mkv` awaiting `mv` — which lives on the **destination**
+  filesystem, so the reserve is checked per filesystem: both `$DISCFORGE_WORK`
+  and each destination must clear it before a job starts. Scratch and
+  reference files are created **only** under `$DISCFORGE_WORK` (`TMPDIR` pointed there), never in
+  a bare `/tmp` the sweep does not own — an artefact outside the swept tree
+  has no owner, no lifetime and no budget. Refuse to start a job below a
+  reserve sized to the next job's scratch. Reap orphaned scratch by pattern
+  and age on every supervision tick, not only at shutdown; delete build
+  copies the moment they are placed. The reaper's patterns exclude parked
+  attempts: a `<name>.<param>.mkv` belongs to its title until that title is
+  placed or explicitly abandoned.
+- **Count the actual constrained resource** — hardware encode engines,
+  memory, scratch IOPS, disk — and run at most that many workers of that
+  kind. Software encodes parallelise; hardware ones usually do not. Note
+  co-tenancy: other agents share this box, and a slow batch is not
+  necessarily a broken one.
+- **Guard every `unlink` with an existence check** — a work file something
+  else already placed must not crash the worker, and a supervisor sweep must
+  never remove a live artefact.
+- **Report every 20 minutes on any job over an hour** — state
+  (`RUNNING`/`DONE`), done vs total per queue, what is running now, **age of
+  last completion in minutes**, what needs a decision, disk free, and
+  contention from other agents, with a **`PROBLEM` line when work is being
+  consumed without completions** (the crash-loop signature) or free space is
+  below the §5 reserve. Never go quiet while debugging — a two-line "still
+  going" is what is wanted. The recurring scheduled task is the mechanism;
+  it may be deleted only when completion is verified on disk.
+- **Run runners and monitors unbuffered** (`python3 -u`, or write straight
+  to the log) — buffered output hides a live process for hours.
+- **Kill by PID, never by pattern** — `pkill -f` matches your own command
+  line and kills the session.
+- **Fix permissions before handoff, every time**: `chown -R 99:100 <dir>`
+  and `chmod -R a+rwX <dir>` — use the numbers, not `nobody:users` (inside
+  this image `nobody` is 65534; Unraid's is 99). Capital `X`: directories
+  get `777`, files stay `666`, no `.mkv` marked executable. Read-only is
+  fine for playback; only writes need the fix.
 
 ## 6. Verify — the part that makes this trustworthy
 
-Structural checks (`discforge audit`) plus a perceptual check, plus eyes.
+**Verification has three tiers, and they are reported separately:**
+
+1. **Measured** — structural assertions and metrics, with the exact method
+   and its known failure modes.
+2. **Inspected** — frames looked at by eye at 1:1, with which frames and what
+   was seen.
+3. **Not verifiable here** — anything requiring perception, taste, or a
+   client/device you do not have.
+
+The word "verified" may only be used for tiers 1 and 2, and must name the
+method. A metric that is **absent or crashed** is a tooling failure. A metric
+that is **inapplicable by design** (e.g. a frame-paired score on a
+legitimately re-timed frame count) is not a defect. In both cases: re-run it
+with a valid configuration, or record a named exception stating why it cannot
+apply — never let a missing metric pass as a silent accept.
+
+**Any frame-paired metric normalises both sides to the same CFR/timebase and
+re-pairs by frame index before scoring.** A score computed on container
+timestamps is not a measurement — a millisecond of PTS jitter is enough to
+compare neighbours. If a score happens to look plausible on unnormalised
+input, that is luck, not evidence.
 
 `discforge audit "$src" "$out" --job … --json …` asserts:
 
@@ -362,9 +548,28 @@ Perceptual checks:
 - Look at frames from the worst-scoring moments, zoomed. If the user can see it,
   it is a failure regardless of the number.
 
-When a title fails: fix the cause (wrong chain, too low quality, wrong rate),
-re-encode, and re-audit. Quarantine after two failures with the audit JSON and
-say so in the report. Never ship a miss silently.
+**Detector adjudication** — the recurring ways a gate lies, general to any
+library. When a sub-score or detector fails, work this table before spending
+an encode:
+
+| detector says | check before believing it | verdict rule |
+|---|---|---|
+| score looks absurd (e.g. p1 of 0.0 on identical frames) | normalise both sides to CFR/timebase; re-pair | nonsense score ⇒ pairing bug, not an encode defect |
+| "new freeze" | frame-to-frame PSNR of the *master* across the same span, together with its luma (YAVG) | master static ⇒ content, not artefact; master moving at normal luma ⇒ real stall; span near black ⇒ PSNR is measuring noise in a near-zero signal — judge by eye on a contrast-boosted frame, record the luma, and never re-encode on this alone |
+| "residual interlace" / repeated fields | re-measure with the treatment's expected frame count | failing on a legitimately re-timed title ⇒ structural; change treatment, don't climb |
+| "no quality metric" | was the metric disabled or inapplicable by design? | absent-by-design is not a defect; re-run with the right config |
+| "p1 below bar" | responsiveness check (§4.1 step 5) | unresponsive ⇒ measurement artefact of near-black/static content; record exception with worst frames at 1:1 — never inflate the file |
+| "stall / no progress" | is a real encoder (`-c:v …`) running, is an audit running, and is the age in the right unit? (rule of record: §0) | busy-but-not-completing is a crash loop, not a stall |
+| "duration mismatch" | frame count, last video PTS, per-stream packet counts; a subtitle tail can extend duration | frames and packets identical ⇒ container metadata, not a defect — accept with a note, never re-encode |
+
+### 6.5 Failure and recovery policy
+
+For each rejection record: cause class, evidence, attempts used, and current
+disposition (retry / escalated treatment / quarantined /
+accepted-with-exception). Acceptance below a class bar is allowed only as a
+named exception with the surrogate evidence and the frames inspected.
+Quarantine is a reported outcome, never a silent drop. A repair pass uses the
+same evidence standard as first acceptance.
 
 ## 7. Name and place it for Jellyfin
 
@@ -397,8 +602,13 @@ Film (Year)/extras/
 
 ## 8. Finish
 
-- One report: what was processed, settings used per source class, sizes in/out,
-  wall time, anything quarantined and why, and anything the user should eyeball.
+- One report, in the honest-report shape — stated separately, not blended:
+  what was measured and how; what was inspected by eye; what was accepted as
+  an exception and why; what is quarantined and why; what the user should
+  spot-check (exact timecodes, not "check it sometime"); and what this run
+  could not verify. Include sizes in/out per source class, and wall time split
+  into necessary work versus self-inflicted rework — the user will ask, and
+  an honest split is more useful than a total.
 - Remind them to reindex Jellyfin (they do it manually).
 - Leave nothing running, no `.part` files, nothing stray in the library.
 
@@ -411,6 +621,12 @@ Film (Year)/extras/
 - They asked for something that contradicts the quality contract.
 
 Otherwise: decide, record the decision in the sidecar and report, and keep going.
+
+## Appendices are evidence
+
+**The appendices are evidence, not rules.** Anything in them that reads like
+a rule must be promoted into the main body (§0, §5, §6) before it is relied
+on. An agent must never have to read an appendix to avoid a foot gun.
 
 ## Appendix: measured baselines from this NAS
 
@@ -452,82 +668,71 @@ held up, and the traps that cost hours.
 4. **butteraugli last, as a tiebreaker.** It is noisy and misalignment-sensitive;
    it ranks candidates, it does not gate them.
 
-**Percentile scores are unreliable on low-luma content.** Fades to black, night
-scenes and lamp-lit interiors score badly on p1 and butteraugli on frames that
-are visually identical, because those metrics amplify small differences in dark
-areas. If a title fails *only* on p1 while the mean is comfortable, look at the
-worst frames before spending an encode. If pushing quality several steps harder
-does not move p1, that is proof it was never a bitrate problem — accept with a
-recorded reason instead of inflating the file.
+**Percentile scores are unreliable on low-luma content — measured evidence.**
+Fades to black, night scenes and lamp-lit interiors scored badly on p1 and
+butteraugli on frames that are visually identical, because those metrics
+amplify small differences in dark areas; on this NAS p1 did not respond to
+bitrate increases while the mean moved. The rule for acting on that lives in
+§4.1 step 5 and the §6 adjudication table — this entry is only the
+measurement behind it.
 
-**Compare candidates at equal bitrate.** A hardware encoder on a nominal
-"quality 22" can score higher than software purely because it spent 50% more
-bits. Normalise by size before judging efficiency, then re-rank.
+**Equal bitrate — measured evidence for the rule in §4.1 step 6.** On this
+job a hardware encoder at a nominal "quality 22" outscored software while
+spending ~50% more bits; normalising by size inverted the ranking. The rule
+lives in §4.1 step 6.
 
-### B.2 The scripts worth building (once per series)
+### B.2 The scripts worth building — one runner, parameterised, importing the single gate module
 
 - **probe-all** — one JSON per source, cached. Never re-probe mid-batch.
 - **plan builder** — folder/title → season/episode mapping, plus the structural
   assertions: every disc's chosen episodes must sum to its play-all runtime, and
   every season's count must match the metadata source. Emit `plan.json` and the
   Jellyfin filenames from the same file.
-- **per-season bracket** — n samples per season × 3 quality steps, audited and
-  tabulated. Record the table in the report.
+- **per-title bracket** — one sample per title × 3 quality steps, audited and
+  tabulated by season for reference. A season table predicts, it never decides;
+  §4.1 step 2 governs.
 - **runner** — encode → audit → accept → remux → place, with a resume triple
   (source fingerprint + sidecar + passing audit), a retry ladder, a duration
-  gate before placing, and unbuffered output.
+  gate before placing, and unbuffered output. One runner for the whole job —
+  two runners means two copies of the gate (§0).
 - **status** — progress as *plan minus done*, plus a rate from the median gap
   between recent completions (an outage cannot skew it).
 - **repair / accept passes** — re-run only audits whose metric is missing or
-  whose evidence is weak, using the same evidence standard as first acceptance.
+  whose evidence is weak, using the same evidence standard as first acceptance
+  (§6.5).
 
 ### B.3 Gotchas, and the fix for each
 
 | gotcha | fix |
 |---|---|
-| declared fps is not the decoded fps | measure frames/seconds; treat the header as a hint |
-| some titles in a series sit at a different native rate | decide rate per title, not per season |
-| bonus features are interlaced/telecined while episodes are not | classify every extra; mixed content needs the hybrid chain (plain deinterlace leaves the film half combed) |
-| a sample-derived quality setting is optimistic or pessimistic by ±0.5 VMAF | bracket several titles per season, or budget a retry ladder (~25–40 min/title) |
-| `pkill -f <pattern>` matches your own shell command line and kills the session | kill by PID |
-| `python3 script.py \| tee log` looks dead for hours | `python3 -u` |
-| ffmpeg refuses `<name>.part` (cannot infer the format) | keep the `.mkv` suffix: `<name>.part.mkv`, rename after |
-| unlinking a work file that something else already placed crashes the worker | guard every `unlink` with `exists` |
-| one dead worker is invisible; the others keep reporting success | progress = plan minus done, reconciled centrally |
-| a truncated work file can pass an audit-only acceptance path | check duration against source before placing |
-| the perceptual scorer crashes and the harness silently falls back to a blunter metric | re-run any audit whose chosen metric is absent |
-| a genuinely static shot reads as a "freeze" in the output but not the source, because denoise removed the dither | test the master across the freeze span (frame-to-frame PSNR); static master = artifact, changing = real stall |
-| container duration drifts with identical frames | compare frame count, last video PTS and per-stream packet counts before condemning it; a subtitle tail can extend duration |
-| repairing can invalidate good work | a repair pass must use the same evidence standard as first acceptance |
+| declared fps is not the decoded fps | rule in §2 (measure frames/seconds; header is a hint) |
+| some titles in a series sit at a different native rate | rule in §2/§4.1 (decide rate per title, not per season) |
+| bonus features are interlaced/telecined while episodes are not | rule in §2/§3 (classify every extra; mixed content needs the hybrid chain) |
+| a sample-derived quality setting is optimistic or pessimistic by ±0.5 VMAF | budget a retry ladder per title (~25–40 min/title); the class is a prior, not a decision (§4.1) |
+| `pkill -f <pattern>` matches your own shell command line and kills the session | rule in §5 (kill by PID) |
+| `python3 script.py \| tee log` looks dead for hours | rule in §5 (unbuffered output) |
+| `python3 status.py \| tail` reports tail's exit code, not the script's | run monitors unpiped, or `set -o pipefail`; the rule lives in §0 |
+| ffmpeg refuses `<name>.part` (cannot infer the format) | the staged intermediate is `.<name>.tmp.mkv` in the destination directory (§0.1) |
+| unlinking a work file that something else already placed crashes the worker | rule in §5 (guard every `unlink` with an existence check) |
+| one dead worker is invisible; the others keep reporting success | rule in §0 (progress = plan minus done, reconciled centrally) |
+| a truncated work file can pass an audit-only acceptance path | place only after the §6 audit passes — frame count against the treatment, duration within 0.75 s |
+| the perceptual scorer crashes and the harness silently falls back to a blunter metric | re-run any audit whose chosen metric is absent — rule and adjudication in §6 |
+| a genuinely static shot reads as a "freeze" in the output but not the source, because denoise removed the dither | adjudicate against the master — see the §6 table (near-black spans need the luma check too) |
+| container duration drifts with identical frames | → §6 table (frame count, last PTS, per-stream packets before condemning it) |
+| repairing can invalidate good work | → §6.5 (same evidence standard as first acceptance) |
 
 ### B.4 Status updates
 
-**This user wants a progress update every 20 minutes on any job longer than an
-hour**, in the same thread, whether or not anything interesting happened. Each
-update: current state (`RUNNING` / `DONE`), counts done vs total, what is running
-right now, and anything that needs a decision. Do not go quiet while debugging —
-a two-line "still going, here is the block" is what is wanted.
-
-Mechanically, a recurring scheduled task bound to the thread does this reliably;
-delete it once the job is finished so it cannot fire afterwards. Ad-hoc sleeps
-work but die with the session.
+**Mechanism only — the cadence rule and its report fields live in §0 and §5.**
+The mechanism that held up on this NAS is a recurring scheduled task bound to
+the thread; delete it once completion is verified on disk so it cannot fire
+afterwards. Ad-hoc sleeps die with the session.
 
 ### B.5 Permissions on a shared NAS
 
-New files this container writes are `666` and new directories are `777` (the
-entrypoint sets `umask 0000`). That is what lets a sibling container such as
-Krusader (`nobody:users`, `99:100` on Unraid) take them: moving or deleting a
-file needs write+execute on its **directory**, not on the file. Files are still
-owned by `root`, and a copy that preserves modes (`rsync -a`, `cp -a`, `tar`)
-recreates the problem.
-
-- Sweep before handoff when anything looks off: `chown -R 99:100 <dir>` and
-  `chmod -R a+rwX <dir>`. Use the numbers: inside this image `nobody` is
-  `65534`, not Unraid's `99`. Capital `X`: directories get `777`, files stay
-  `666`, and no `.mkv` is marked executable.
-- Check the **directory** too. A `755 root:root` parent blocks moves even when
-  every file inside is world-writable.
-- On Unraid the GUI equivalent is **Tools → New Permissions**, which is
-  per-share and sweeps the whole share.
-- State the distinction when it comes up: read-only is fine for playback,
-  only writes need the fix.
+**Evidence for the §5 rule.** Files written by a root container landed as
+`root:root` with `644` on the share: Jellyfin could play them, but the user's
+file manager could not edit or move them — surfacing as "permissions are
+wrong" with nothing broken. On Unraid the GUI equivalent is **Tools → New
+Permissions**, which is per-share and sweeps the whole share. The fix and its
+numbers live in §5.
