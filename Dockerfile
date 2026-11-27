@@ -361,10 +361,11 @@ COPY bin/pair /usr/local/bin/pair
 COPY bin/chromium /usr/local/bin/chromium
 COPY bin/ship /usr/local/bin/ship
 COPY bin/council /usr/local/bin/council
+COPY bin/pr-wait /usr/local/bin/pr-wait
 COPY bin/discforge /usr/local/bin/discforge
 
 RUN set -eux; \
-    chmod 0755 /usr/local/bin/preview /usr/local/bin/agent-notes /usr/local/bin/tooling /usr/local/bin/pair /usr/local/bin/chromium /usr/local/bin/ship /usr/local/bin/council /usr/local/bin/discforge /usr/local/bin/ffmpeg-vmaf; \
+    chmod 0755 /usr/local/bin/preview /usr/local/bin/agent-notes /usr/local/bin/tooling /usr/local/bin/pair /usr/local/bin/chromium /usr/local/bin/ship /usr/local/bin/council /usr/local/bin/pr-wait /usr/local/bin/discforge /usr/local/bin/ffmpeg-vmaf; \
     ldconfig; \
     ffmpeg-vmaf -hide_banner -filters | grep -q libvmaf; \
     echo '--- final layout: rpath, soname and model path as discforge probes them ---'; \

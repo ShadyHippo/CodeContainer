@@ -155,6 +155,12 @@ build the image, push it, deploy, verify — is the `full-send` skill. The
 mechanical half is `ship`; `ship --status` reports whether the last deploy
 actually landed. Do not reach for it unless the user asked for a release.
 
+Sending a change in any other repo to a merged PR with nobody watching — prove
+it, review it with the `council` skill, file the PR, babysit it, merge it — is
+the `send-it` skill ("send it"). In repos other than this one, "full send"
+means `send-it`. The same work only up to the commit and push, ready for the
+user's review, is the `prep-it` skill ("prep it").
+
 When the user wants **more opinions** — launch copy, a plan, a review, a
 trade-off call — that is the `council` skill. Three free-or-near-free models —
 GLM 5.3 Flash, DeepSeek V4.1 Flash and MiMo v2.6 Flash — review the work or
