@@ -1,131 +1,175 @@
 ---
 name: send-it
-description: Take a change to a merged PR with nobody watching — prove it, review it with the council, file it, babysit it, merge it. Trigger this if the user says "send it", "send-it", or wants the work to go end to end to a merged PR without stopping in between.
+description: Ship a change to CodeContainer end to end in one pass — verify it, review it with the council, commit and push, build and push the container image, deploy it through DockerDeploy, verify the deploy, and settle the thread. Use when the user says "send it", "send-it", "full send", "ship it", "release", or "deploy this".
 ---
 
-# Send It
+# Send it
 
-If the user triggered this, they are not watching this thread, and they want
-you to complete the work end-to-end autonomously. Your updates and your final
-message go unread until long after you stop. You own the work from its current
-state to a merged PR.
+The happy path is silent: the user should not have to think about any of it.
+Do not narrate each step, do not ask for confirmation between steps, and do not
+stop to summarise until the end. If something is genuinely wrong, stop at that
+step and report it — a half-shipped change is worse than an unshipped one.
 
-If the user did not explicitly request "send it" in some clear way, do not
-assume full autonomy. If they did, everything below applies.
+Do not use this skill unless the user asked for a release. "Commit this" means
+commit; it does not mean build and deploy.
 
-"Full send" means this skill in any repo other than CodeContainer. In the
-CodeContainer repo itself, "full send" is the `full-send` release skill —
-building and deploying the container image — and not this skill.
+This skill ships **CodeContainer itself** — the `ship` script builds
+`ghcr.io/shadyhippo/codecontainer` and asks DockerDeploy for the
+`codecontainer` stack. It is seeded for every agent in every project, so if you
+are in some other repo, it does not apply: that project has its own deploy
+script, or none. Say so instead of running `ship` there.
 
-The user grants you permission to:
+`prep-it` is this skill's subset: the same preparation, ending before the
+commit. If the user says "prep it", run that instead.
 
-- Merge the PR once the merge gate passes.
-- Force-push the PR's own branch with `--force-with-lease` after a rebase.
-- Use the test methods that Proof needs, without asking first.
+## 0. Preconditions
 
-## Testing permission
+- You are in the project repo, not a scratch directory.
+- The change is finished. If you would not defend it in review, stop here.
+- `gh auth status` works and `git remote -v` points at the repo you expect.
 
-A "send it" request is the permission. If a project file or other instruction
-says to ask before a test method, or to leave testing to the user, this request
-replaces that rule for this task.
+## 1. Verify the change — do not skip this
 
-That includes ask-first rules for computer use, browser automation, simulators
-and devices, running the app or a dev server, screenshots, and visual checks.
-Use the method that gives direct proof. List it in the report.
+Re-read what you are about to ship. Not the summary you wrote earlier: the
+actual diff.
 
-Rules about how to test still apply. Follow rules that name the correct
-command, fixture, or check. This permission only removes the ask-first or
-leave-it-to-the-user step. If a preferred method cannot prove the change, use a
-gated method under this permission.
+```bash
+git status --short          # every path accounted for
+git diff                    # unstaged
+git diff --staged           # staged
+git log --oneline -10       # match the message style
+```
 
-It covers only the tests needed for this task. It does not add permission for
-the steps under "Asking the user", such as production changes or data deletion.
-It also does not bypass a harness or system approval prompt if one appears.
+Check specifically:
 
-## Steps
+- **Secrets.** No tokens, `.env` files, private keys, or `GH_TOKEN` values.
+  This container has a live GitHub token in its environment; grep for it.
+- **Debug leftovers.** `console.log`, `print(`, `set -x`, commented-out code,
+  `TODO`/`FIXME` you added, temporary file paths.
+- **Scope.** Nothing unrelated to the request. No drive-by reformatting.
+- **Deletions.** Every removed line was meant to go.
+- **The claim.** Does the code actually do what the user asked? Re-read the
+  requirement, not just the code.
 
-1. **Finish the change.** Complete the goal from the user's request with the
-   smallest change that works. Fix the case that happened, not every case that
-   could. If you are on the default branch, create a branch first. If a
-   `prep it` just finished this change, it is already finished, proven and
-   reviewed — confirm the working tree still holds the reviewed diff, then skip
-   to step 4.
-2. **Prove it.** Get proof for every change you made. See "Proof".
-3. **Get feedback.** Use the `council` skill to review the changes — three
-   cheap models score the work out of 10, your agent fixes what they flag, and
-   the loop repeats under the council's stop rule. The council's review table
-   goes in the PR description per that skill.
-4. **File the PR** with the `file-pr` skill. Rebase onto the latest default
-   branch first. Add one short line to the description that says how you proved
-   the change.
-5. **Babysit the PR** with the `babysit-pr` skill. Fix real findings and CI
-   failures. Get proof for each fix before you push it.
-6. **Merge** when the merge gate passes.
-7. **Report** in your final message: the PR link, the merge commit, your proof,
-   and each decision you made for the user.
+Then run the project's own checks. For shell and image work in this repo:
 
-Stay active from step 1 to step 7. If you end your turn while checks or bots
-are pending, the work stops, because nobody will prompt you again. Wait with
-the watcher from `babysit-pr`, so something wakes you when the PR changes. In
-T3 Code that is `watch_pull_request`. If you stop before the merge, call
-`unwatch_pull_request` first.
+```bash
+bash -n entrypoint.sh bin/* scripts/*.sh
+shellcheck entrypoint.sh bin/* scripts/*.sh
+```
 
-## Proof
+For a Dockerfile change: the new layer is ordered so it does not invalidate the
+expensive layers above it, and nothing secret is baked in.
 
-Proof is evidence you observed yourself in this session: command output, a
-reproduction, a screenshot. Use the most direct proof the change allows:
+For a behaviour change: exercise it. Run the function, hit the endpoint, load
+the page. Reading the code is not the same as running it.
 
-- Reproduce the original failure, apply the fix, then watch the same
-  reproduction pass.
-- Run the checks that the repo's CI runs (typecheck, lint, tests).
-- Add one focused test that fails without the fix, when the behavior has none
-  and the repo has a test setup.
-- For UI and runtime behavior, run the app and look at the change. Green mocked
-  tests do not prove that the user experience works. Attach screenshots to the
-  PR when they help and you have a way to upload them.
+If you cannot verify it, say so and **do not ship**. "I think this is right" is
+a failure report, not a green light.
 
-When you cannot find a way to prove a change, you do not have full confidence.
-Ask the user.
+## 2. Council review
 
-## Merge gate
+Run the `council` skill on the diff before committing. Three cheap models
+review the change read-only and score it out of 10. Fix real findings — each
+fix gets its own proof — before moving on. Do not edit files while a member is
+reviewing the same checkout. A plateau with no open findings does not block the
+release; note it in the final report.
 
-Full confidence means all of these are true on the latest commit:
+If a `prep it` just finished this change in this thread, steps 1 and 2 are
+already done: confirm the working tree still holds the reviewed diff and go
+straight to step 3.
 
-- Your proof covers every change in the diff.
-- Required checks are green.
-- Review bots have finished, and each finding is fixed or dismissed with a
-  written reason.
-- No human review still requests changes.
-- The branch is up to date with the default branch, and GitHub reports it as
-  mergeable.
+## 3. Commit and push
 
-Merge with the method the repo uses. Check the allowed methods and recent
-merged PRs. If the repo uses a merge queue or auto-merge, stay until GitHub
-reports the PR as merged. Merge through branch protection as configured. Never
-use `--admin` or other bypasses. You can ignore automated reviews that request
-"needs human review" if you have high confidence in your changes.
+One commit, imperative subject, body only if the *why* is not obvious from the
+diff.
 
-## Asking the user
+```bash
+git add -A
+git commit -m "<what changed and why>"
+git push origin HEAD
+```
 
-A question in a normal message goes unseen, and the thread looks done. To ask
-the user something, use the harness's question tool so the thread shows that it
-is waiting: the question tool your harness has. Put all the context in the
-question: the PR link, what blocks you, and the options with your
-recommendation first.
+Confirm the push actually landed:
 
-Ask only when you cannot continue alone:
+```bash
+git rev-parse HEAD
+git ls-remote origin "refs/heads/$(git rev-parse --abbrev-ref HEAD)"
+```
 
-- You cannot prove the change.
-- The merge gate cannot pass, and you cannot fix that yourself.
-- The next step is outside the grant above: deleting data, touching
-  production, changing things outside the repo, closing a PR, or force-pushing
-  any other branch.
-- The goal is ambiguous in a way that changes the result.
-- Another PR makes this one obsolete.
+The two must match. Never `--force`, never `--no-verify`, never push to a
+branch you did not intend.
 
-Decide everything else yourself with sensible defaults, and list those
-decisions in the report.
+## 4. Build, push and deploy
 
-If no question tool is available, or the tool returns no answer, take the safe
-path: leave the PR open and unmerged, and start your final message with the
-question.
+```bash
+ship
+```
+
+`ship` refuses to run unless the worktree is clean and HEAD is already on
+origin, so step 3 is a real precondition, not a formality. It then:
+
+1. builds `ghcr.io/shadyhippo/codecontainer:<sha>` and `:latest` with
+   `buildah`, baking the commit in as `GIT_SHA`;
+2. pushes both;
+3. writes a pending-deploy marker and schedules
+   `POST /run/codecontainer` after 120s.
+
+The delay exists because DockerDeploy recreates **this** container, which kills
+the session. Your turn must be over before that happens.
+
+Useful variants: `ship --no-deploy` (build and push only), `ship --dry-run`
+(show the plan), `ship --delay N`.
+
+## 5. Verify the deploy
+
+You cannot watch the new container from inside the old one — it is gone. The
+verification is deferred by design:
+
+- The marker `~/.config/codecontainer/pending-deploy` records the commit you
+  shipped.
+- On the next boot the entrypoint compares it with the commit baked into the
+  running image and appends `verified sha=…` or `MISMATCH expected=… running=…`
+  to `~/.config/codecontainer/deploy.log`.
+- `ship --status` prints the last deploy block and exits non-zero on a
+  mismatch.
+
+So "success" at this point means: the image was built and pushed, the deploy
+request was accepted and scheduled, and the marker is in place. Say exactly
+that. Do not claim the new container is running when you cannot see it.
+
+`ship --status` right after shipping will report `deploy pending` — that is the
+expected state, not a failure. It only becomes a verdict after the restart.
+
+If the user is still around, `ship --status` after the restart is the follow-up.
+If they are not, the log is the record.
+
+## 6. Settle
+
+Only when steps 1–5 all succeeded:
+
+```
+t3_thread_organize({ action: "settle" })
+```
+
+Settling applies at turn end. If that tool is not available (you are not running
+under T3 Code), just end the turn — do not invent a workaround. Then reply with
+one or two lines: what shipped, the commit, that the council ran and its
+outcome, and that the deploy is scheduled. No questions, no "let me know if you
+want anything else".
+
+## When something fails
+
+Stop at the failing step. Do not continue to the next one, and do not retry a
+deploy that may already be in flight.
+
+Report:
+
+1. **Which step failed** (preconditions / verify / council / commit / push /
+   build / deploy).
+2. **The exact command and its error**, trimmed to the useful lines.
+3. **What state you left it in** — verified? reviewed? committed? pushed?
+   image built? deploy scheduled or not?
+4. **What you would do next**, if it is obvious.
+
+Never report success for a step you did not observe succeeding.

@@ -150,16 +150,14 @@ and exposes one audited script per stack:
 - Reachable only on the internal Docker network, by that name. There is no
   public URL.
 
-Shipping a change to **this** container end to end — verify, commit, push,
-build the image, push it, deploy, verify — is the `full-send` skill. The
-mechanical half is `ship`; `ship --status` reports whether the last deploy
-actually landed. Do not reach for it unless the user asked for a release.
+Shipping a change to **this** container end to end — verify, council, commit,
+push, build the image, push it, deploy, verify — is the `send-it` skill
+("send it"). The mechanical half is `ship`; `ship --status` reports whether
+the last deploy actually landed. Do not reach for it unless the user asked for
+a release.
 
-Sending a change in any other repo to a merged PR with nobody watching — prove
-it, review it with the `council` skill, file the PR, babysit it, merge it — is
-the `send-it` skill ("send it"). In repos other than this one, "full send"
-means `send-it`. The same work only up to the commit and push, ready for the
-user's review, is the `prep-it` skill ("prep it").
+The same work only up to the commit — verified and council-reviewed, nothing
+built or deployed — is the `prep-it` skill ("prep it").
 
 When the user wants **more opinions** — launch copy, a plan, a review, a
 trade-off call — that is the `council` skill. Three free-or-near-free models —

@@ -361,10 +361,12 @@ A run with no new image is a no-op, because compose compares image IDs and only
 recreates what changed. `codecontainer` recreates this container, so it ends the
 session that asked for it — call it last.
 
-### Shipping a change: the `full-send` skill
+### Shipping a change: the `send-it` skill
 
-Agents get a `full-send` skill that does the whole loop — verify, commit, push,
-build, push the image, deploy — and settles the thread on success. It is seeded
+Agents get a `send-it` skill that does the whole loop — verify, council review,
+commit, push, build, push the image, deploy — and settles the thread on
+success. Its subset `prep-it` runs the same preparation — verify plus council —
+and stops before the commit for the user's review. Both are seeded
 into `~/.config/opencode/skills`, `~/.codex/skills`, `~/.claude/skills` and
 `~/.agents/skills` from `config/skills/`.
 
