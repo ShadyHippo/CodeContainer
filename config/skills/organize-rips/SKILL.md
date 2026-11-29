@@ -149,6 +149,19 @@ Interpretation that saves time:
   is inside. Rip tools routinely stash the real episodes there.
 - Duplicated content across a disc is common: play-alls, alternate cuts,
   duplicated title sets.
+- **Disc title order is not episode order.** Box sets store episodes out of
+  sequence (two of six discs on one measured set stored them reversed), and a
+  disc's root title may be either episode. Assign episodes by runtime and
+  content, never by position; when two assignments are plausible, sample a
+  frame mid-title and look — one frame usually settles it.
+- **When the same title exists twice with different track sets** (ARM
+  routinely rips it both ways), keep the version with the fuller track set and
+  record the duplicate. Verify by duration, not by filename.
+- **Content repeated byte-identical across discs** (same byte size, but md5
+  differs because the mux differs) is one extra placed once at series level,
+  not once per disc. A set of short parts whose durations sum exactly to a
+  longer title is that longer title split into chapters — place the play-all,
+  record the parts as duplicates.
 - Looping menu and intro clips (seconds long, no dialogue) are reported and
   deliberately not placed in the library.
 - If a season looks like it is missing episodes, they are probably inside a
@@ -158,9 +171,11 @@ Interpretation that saves time:
 
 Match titles by structure before name: runtime within tolerance, chapter
 count and chapter start times, frame count at a shared rate, stream
-inventory, and scene-change timing where available. Filenames, folder names
-and disc labels are hints, corroborated last. Record the evidence used for
-every match in the plan — it is the same evidence a later merge or
+inventory, and scene-change timing where available. Filenames, folder names,
+disc labels **and title numbers/position** are hints, corroborated last. For
+box-set extras, published reviews of the release list the supplement names
+with durations — match by duration plus a content frame. Record the evidence
+used for every match in the plan — it is the same evidence a later merge or
 alternate-cut decision needs (see the merge-audio-tracks skill).
 
 ## 2. Diagnose the source
@@ -471,21 +486,84 @@ how they get skipped:
   kind. Software encodes parallelise; hardware ones usually do not. Note
   co-tenancy: other agents share this box, and a slow batch is not
   necessarily a broken one.
+- **Lane utilization and parallelism.** Count the constrained resource per
+  lane before deciding what can run in parallel.
+  - **With hardware acceleration** the encode is GPU-bound and the audit
+    CPU-bound: two independent lanes. **Audit title N while encoding N+1,
+    always** — on Blu-ray-class sources the batch is always audit-bound (an
+    audit runs ~1.2× the video's duration), and pipelining is the single
+    largest wall-time win available at no cost in gate strength.
+  - **With software encoders** (DVD-class ladders, or hardware unavailable)
+    the encoder and the audit compete for the same cores: two work streams,
+    one resource. Size them to the box (e.g. one encode plus one audit whose
+    VMAF thread count fits alongside it) or interleave; do not assume
+    pipelining is free, and measure before adding workers.
+  - **Utilization check on every supervision tick.** If a resource is idle
+    while work remains in any queue — an idle GPU with CPU-only work pending,
+    idle cores during an audit's single-threaded phases, a wedged encoder
+    with software work that can proceed — either move work onto the idle
+    resource or log one line saying why not. "Not really" is a valid answer
+    when the restart cost (an in-flight audit redone) exceeds the saving;
+    state the trade in one line.
+  - **An outage on one resource must not idle work on the other.** A wedged
+    or absent GPU does not stop SD extras or software ladder rungs; a
+    saturated CPU does not stop a hardware encode. The status report says
+    which resources are live.
+  - **A second audit consumer** is worth it only when remaining audit-hours
+    exceed the restart cost by a clear margin — and only when the encoding
+    lane isn't already consuming the cores. The safe middle path: hand-run
+    individual audits outside the runner, using the same gate and paths, so
+    the runner's audit cache consumes them idempotently.
+  - **Multi-consumer queues need atomic pops and per-consumer busy markers**;
+    a single consumer needs neither. A producer that must stop waits for
+    queue-empty **and** every consumer idle, then re-checks once for late
+    arrivals before signalling.
+- **Watchdogs exist before the first encode, not after the first incident.**
+  Each encode gets an output watchdog: if the output file stalls (no growth,
+  ≤1 MiB total) for 5 consecutive minutes, kill the encode child **by PID**,
+  mark a tooling failure, and continue the batch. A wedged encode sits
+  silent for hours otherwise — one measured case burned 101 minutes on a
+  0-byte output.
+- **Never edit a running script** — bash reads scripts lazily, and an
+  in-place edit can corrupt the executing loop. Stop the runner by PID,
+  edit, relaunch; the resume state makes that cheap.
+- **Audit caches bind to the artefact, not the filename.** A cached audit is
+  valid only while the job sidecar is not newer than the audit JSON; a retry
+  at a new quality re-encodes and must re-audit. Never let a verdict computed
+  on one encode be consumed by a different one. The same discipline catches
+  truncated outputs before placement: a placed file's size must match its
+  audit's `size_out`.
 - **Guard every `unlink` with an existence check** — a work file something
   else already placed must not crash the worker, and a supervisor sweep must
   never remove a live artefact.
 - **Report every 20 minutes on any job over an hour** — state
-  (`RUNNING`/`DONE`), done vs total per queue, what is running now, **age of
-  last completion in minutes**, what needs a decision, disk free, and
-  contention from other agents, with a **`PROBLEM` line when work is being
-  consumed without completions** (the crash-loop signature) or free space is
+  (`RUNNING`/`DONE`), done vs total per queue, what is running now **per
+  resource (encode/audit)**, **age of last completion in minutes**, what
+  needs a decision, disk free per filesystem, and contention from other
+  agents, with a **`PROBLEM` line when work is being consumed without
+  completions** (runner alive but neither an encoder nor an audit running;
+  zero placements in 90+ minutes; the crash-loop signature) or free space is
   below the §5 reserve. Never go quiet while debugging — a two-line "still
-  going" is what is wanted. The recurring scheduled task is the mechanism;
-  it may be deleted only when completion is verified on disk.
+  going" is what is wanted.
+  The mechanism is a **recurring scheduled task created before the first
+  encode starts** — interval 20 minutes, bound to the thread, fresh session,
+  with a **self-contained prompt**: log and state paths, counts
+  (placed/failed/adjudicated/parked) against the plan's true total,
+  runner-alive by pidfile, live-work counts per resource, disk free per
+  filesystem, minutes since last placement, and the PROBLEM rules above. The
+  task **deletes itself only when completion is verified on disk** (a
+  batch-done log line and placed = plan total); if the batch stops for any
+  reason it keeps reporting PROBLEM — it is the thing that tells the user to
+  come back. Never use turn-side sleeps as the reporting mechanism — they die
+  with the turn and hide stalls.
 - **Run runners and monitors unbuffered** (`python3 -u`, or write straight
   to the log) — buffered output hides a live process for hours.
-- **Kill by PID, never by pattern** — `pkill -f` matches your own command
-  line and kills the session.
+- **Kill by PID, never by pattern** — `pkill -f`/`pgrep -f` match **your own
+  command line** (if the pattern string appears in the command doing the
+  matching, you are on the list). Use pidfiles and explicit child PIDs
+  (`pgrep -P`), and walk the tree two levels — killing a runner's main PID
+  does not kill its background subshells, and a survivor keeps processing the
+  queue in parallel with its replacement.
 - **Fix permissions before handoff, every time**: `chown -R 99:100 <dir>`
   and `chmod -R a+rwX <dir>` — use the numbers, not `nobody:users` (inside
   this image `nobody` is 65534; Unraid's is 99). Capital `X`: directories
@@ -564,6 +642,17 @@ an encode:
 | "p1 below bar" | responsiveness check (§4.1 step 5) | unresponsive ⇒ measurement artefact of near-black/static content; record exception with worst frames at 1:1 — never inflate the file |
 | "stall / no progress" | is a real encoder (`-c:v …`) running, is an audit running, and is the age in the right unit? (rule of record: §0) | busy-but-not-completing is a crash loop, not a stall |
 | "duration mismatch" | frame count, last video PTS, per-stream packet counts; a subtitle tail can extend duration | frames and packets identical ⇒ container metadata, not a defect — accept with a note, never re-encode |
+| identical detector failures at identical timecodes across sibling episodes | episodes of a series share the same intro/title-card structure (measured: "Part N" cards + HBO logos trip the freeze and telecine detectors at ~4 min in every episode of a set) | adjudicate once against the source; sibling episodes with the same signature at the same spans inherit the verdict |
+
+**Disposition each reason class independently.** One audit can fail for
+several reasons at once; each class gets its own evidence-based verdict, and
+the file is rejected only if a class is rejected:
+detector reasons (freeze/telecine/interlace) → adjudicate against the
+source spans; VMAF p1-only shortfalls → the responsiveness check and, if
+covered, the recorded policy exception (§6.5); VMAF mean shortfalls → the
+ladder; anything unclassifiable → park for review. Never let one class's
+rule reject a file whose other reasons were exonerated — and never let a
+policy exception paper over a detector failure that hasn't been adjudicated.
 
 ### 6.5 Failure and recovery policy
 
@@ -571,8 +660,14 @@ For each rejection record: cause class, evidence, attempts used, and current
 disposition (retry / escalated treatment / quarantined /
 accepted-with-exception). Acceptance below a class bar is allowed only as a
 named exception with the surrogate evidence and the frames inspected.
-Quarantine is a reported outcome, never a silent drop. A repair pass uses the
-same evidence standard as first acceptance.
+When the same exception applies batch-wide (measured: every episode of a
+grain-heavy set fails p1 at the chosen quality while the responsiveness
+check shows the visible difference is nil), record it **once as a written
+policy** — the measured responsiveness, the frames inspected and the
+decision — and mark each accepted title with that policy rather than
+re-litigating per title. The policy stays overrideable: one word from the
+user re-opens it. Quarantine is a reported outcome, never a silent drop. A
+repair pass uses the same evidence standard as first acceptance.
 
 ## 7. Name and place it for Jellyfin
 
@@ -600,6 +695,15 @@ Film (Year)/extras/
   files in a Season folder; Jellyfin parses them as episodes.
 - `-featurette` / `-trailer` / `-behindthescenes` suffixes are for an extra that
   belongs to one specific episode; otherwise use a folder.
+- **Name box-set extras from the release's published supplement list**
+  (Blu-ray/DVD reviews list every extra with its duration). Match by duration
+  plus one content frame; a name that can't be pinned down gets a descriptive
+  placeholder and a flag in the report, never a guess presented as fact.
+- **Content repeated across discs is placed once** at series level
+  (byte-size identity, verified by a frame spot-check — md5 differs because
+  the mux differs). Redundant duplicates of placed content (individual
+  previews that also exist as a play-all; chapter parts that sum to a
+  play-all) are reported and deliberately not placed, like menu loops.
 - Specials/bonus discs → `Season 00`. Films on TV discs stay films.
 - Sidecars, reports and `_review/` material live outside the library.
 
@@ -677,7 +781,10 @@ butteraugli on frames that are visually identical, because those metrics
 amplify small differences in dark areas; on this NAS p1 did not respond to
 bitrate increases while the mean moved. The rule for acting on that lives in
 §4.1 step 5 and the §6 adjudication table — this entry is only the
-measurement behind it.
+measurement behind it. A second measured case (Appendix C) found p1 *mildly*
+responsive (+1.5 per +20% size, never crossing the bar) with the visible
+difference still nil at 1:1 — the same rule covers both: inspect, then
+decide on visibility, not on the number.
 
 **Equal bitrate — measured evidence for the rule in §4.1 step 6.** On this
 job a hardware encoder at a nominal "quality 22" outscored software while
@@ -723,13 +830,22 @@ lives in §4.1 step 6.
 | a genuinely static shot reads as a "freeze" in the output but not the source, because denoise removed the dither | adjudicate against the master — see the §6 table (near-black spans need the luma check too) |
 | container duration drifts with identical frames | → §6 table (frame count, last PTS, per-stream packets before condemning it) |
 | repairing can invalidate good work | → §6.5 (same evidence standard as first acceptance) |
+| two runner generations overlap after a restart; the survivor keeps processing the queue and a truncated partial lands in the library | kill the whole process tree (children and grandchildren) by PID and verify nothing is alive before relaunching (§5) |
+| a stale audit JSON passes a newly re-encoded file, or fails it on old evidence | audit caches bind to the artefact: sidecar-newer-than-audit invalidates (§5) |
+| a wedged encode writes 0 bytes for 101 minutes unnoticed | the per-encode output watchdog exists before the first encode (§5) |
+| the runner script is edited while it executes; bash's lazy read corrupts the loop | never edit a running script — stop by PID, edit, relaunch; resume state makes it cheap (§5) |
+| the scheduled-task monitor is created after the first incident | it exists before the first encode (§5); adding it after is how a wedge eats 100 unnoticed minutes |
 
 ### B.4 Status updates
 
 **Mechanism only — the cadence rule and its report fields live in §0 and §5.**
 The mechanism that held up on this NAS is a recurring scheduled task bound to
 the thread; delete it once completion is verified on disk so it cannot fire
-afterwards. Ad-hoc sleeps die with the session.
+afterwards. Ad-hoc sleeps die with the session. The task is created **before
+the first encode**, not after the first incident, and its prompt is
+self-contained (fresh session): paths, counts against the plan's true total,
+runner-alive check, live-work counts per resource, PROBLEM rules, and the
+delete-on-verified-completion condition (§5).
 
 ### B.5 Permissions on a shared NAS
 
@@ -739,3 +855,42 @@ file manager could not edit or move them — surfacing as "permissions are
 wrong" with nothing broken. On Unraid the GUI equivalent is **Tools → New
 Permissions**, which is per-share and sweeps the whole share. The fix and its
 numbers live in §5.
+
+## Appendix C: grain-heavy 1080p box set (Band of Brothers, 2008 Blu-ray)
+
+Evidence from a 6-disc, 10-episode, 21-title job (Nov 2026). Heavy
+deliberate film grain — war footage, night scenes — the hard case for
+hardware AV1. Starting hypotheses only; verify per disc.
+
+- **ARM layout:** each episode-disc had the episode A at the root and both
+  episodes again under `extras/` with different track sets; two of six discs
+  stored the episodes in reverse order; identical extras (previews, menu
+  stings) repeated byte-size-identical on all five episode discs; the bonus
+  disc's 12 diary parts summed to exactly the 56-min diaries play-all.
+- **Episodes:** 1080p VC-1 progressive 23.976 (verified: zero duplicate
+  frames), ~29 Mbps, 6 audio + 7 PGS tracks; the bonus disc's SD extras were
+  true 480i/29.97 MPEG-2 needing `bwdif`.
+- **Grain vs encoder, measured on 2–3 min samples:** hardware AV1 (VAAPI
+  ICQ 22, 10-bit, blbrc) passed every bar at ~44% of source; SVT preset 4/6
+  at CRF 20–22 failed the p1 bar on combat content (grain smear, visible
+  plastic skin, butteraugli worst-case 4.0) and was ~10× slower. Software's
+  win was real only at 480p.
+- **Sample vs full-length p1:** samples predicted p1 ≈ 91.3; full-episode
+  audits measured 87.4–88.3 across four war episodes (the brightest episode
+  passed at 91.1). The worst 1% of a full episode digs deeper than any
+  2–3 minute sample — §4.1 step 2's "samples never decide" is load-bearing.
+- **p1 responsiveness:** ICQ 22→20 (+20% size) moved p1 only +1.55 and never
+  crossed the bar; ICQ 18 projected ~90.5 at +43% size. Worst frames
+  inspected at 3× zoom + histogram boost showed mild near-black grain
+  attenuation, invisible at 1:1 — accepted under a recorded policy rather
+  than inflating files (§6.5).
+- **Speed on this box:** hardware ≈ 3.3–4× realtime at 1080p; audits ran
+  ~1.2× the video's duration (≈90 min per 73-min episode) — the batch was
+  always audit-bound, and the pipelined audit lane was the biggest wall-time
+  win (§5).
+- **Infrastructure:** a VAAPI driver wedge (two encode contexts in
+  unkillable D-state; `vainfo` itself hangs; unfixable from inside the
+  container — `/sys` is read-only) needed a host reboot. Per-encode
+  watchdogs and resume state turn such outages into pauses, not losses.
+- **Outcome:** 165.8 → 79 GiB (48%), all 21 titles placed, zero
+  quarantines; exceptions as recorded policies in §6.5.
