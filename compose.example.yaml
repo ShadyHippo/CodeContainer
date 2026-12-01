@@ -136,8 +136,9 @@ services:
       # Put it on a pool, not the array.
       - "${MISE_DIR:-./mise}:/mise"
 
-      # buildah image storage. vfs copies whole layers, so this grows fast -
-      # keep it off Docker storage like everything else.
+      # buildah image storage (overlay; unchanged layers are shared). It still
+      # grows with stale tags, so keep it off Docker storage and let `ship`
+      # reap it - keep it off Docker storage like everything else.
       - "${CONTAINERS_DIR:-./containers}:/var/lib/containers"
 
       # -----------------------------------------------------------------------

@@ -42,6 +42,8 @@ COMMIT_FILE="${COMMIT_FILE:-/etc/codecontainer/commit}"
 DEPLOY_LOG="${STATE_DIR}/deploy.log"
 PENDING="${STATE_DIR}/pending-deploy"
 BUILD_LOG="${STATE_DIR}/build.log"
+# How many commit tags to keep locally. :latest is always kept on top of these.
+KEEP_SHA="${KEEP_SHA:-2}"
 
 usage() {
   cat <<'EOF'
@@ -51,13 +53,53 @@ ship - verify, build, push and deploy this container
   ship --no-deploy     build + push only
   ship --dry-run       print what would happen, touch nothing
   ship --status        report the last deploy (and exit 1 on a mismatch)
+  ship --reap          prune superseded local images and exit
   ship --delay N       seconds to wait before deploying (default 120)
 
-Environment: IMAGE, DEPLOY_NAME, DEPLOY_URL, DELAY, STATE_DIR
+Environment: IMAGE, DEPLOY_NAME, DEPLOY_URL, DELAY, STATE_DIR, KEEP_SHA
 EOF
 }
 
 die() { printf 'ship: %s\n' "$*" >&2; exit 1; }
+
+# --- reap --------------------------------------------------------------------
+# A build always leaves a complete image behind, and nothing removes superseded
+# commit tags or the dangling layers a failed build drops into the store. The
+# overlay driver means unchanged layers cost nothing, but the tags themselves
+# still pile up, so keep a bounded window: :latest plus the last KEEP_SHA
+# commit tags. Best effort - reaping must never fail a release.
+reap() {
+  local keep="$KEEP_SHA" before after tags i=0 tag
+  [ "$keep" -ge 1 ] 2>/dev/null || keep=2
+  before="$(du -shx /var/lib/containers/storage 2>/dev/null | cut -f1)"
+
+  # Commit tags only (12 hex), newest first. Read the JSON rather than
+  # `images --format`: the formatter prints a single tag per image and a
+  # relative date ("3 minutes ago"), neither of which sorts.
+  if command -v jq >/dev/null 2>&1; then
+    tags="$(buildah images --json 2>/dev/null \
+      | jq -r --arg repo "${IMAGE}:" '
+          .[] | .createdatraw as $t
+          | .names[]? | select(startswith($repo)) | ltrimstr($repo) as $tag
+          | select($tag | test("^[0-9a-f]{12}$"))
+          | "\($t) \($tag)"' 2>/dev/null \
+      | sort -r | awk '{print $2}')"
+
+    while IFS= read -r tag; do
+      [ -n "$tag" ] || continue
+      i=$((i + 1))
+      [ "$i" -le "$keep" ] && continue
+      buildah rmi "${IMAGE}:${tag}" >/dev/null 2>&1 || true
+    done <<< "$tags"
+  fi
+
+  # Untagged leftovers: superseded commit images plus pulled build bases.
+  buildah rmi --prune >/dev/null 2>&1 || true
+
+  after="$(du -shx /var/lib/containers/storage 2>/dev/null | cut -f1)"
+  printf 'ship: reaped local images - store %s -> %s (kept :latest + %s commit tags)\n' \
+    "${before:-?}" "${after:-?}" "$keep"
+}
 
 # --- --status ----------------------------------------------------------------
 status() {
@@ -90,6 +132,7 @@ dry_run=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --status) mode=status ;;
+    --reap) mode=reap ;;
     --no-deploy) do_deploy=0 ;;
     --dry-run) dry_run=1 ;;
     --delay)
@@ -102,6 +145,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ "$mode" = status ] && { status; exit $?; }
+[ "$mode" = reap ] && { reap; exit 0; }
 
 mkdir -p "$STATE_DIR"
 
@@ -169,6 +213,9 @@ buildah push "${IMAGE}:latest" >>"$BUILD_LOG" 2>&1 \
 
 digest="$(cat "${STATE_DIR}/last-digest" 2>/dev/null || echo unknown)"
 printf 'ship: pushed %s\n' "$digest"
+
+# The image is in the registry now, so the local copies are pure cache.
+reap
 
 if [ "$do_deploy" = 0 ]; then
   printf 'ship: --no-deploy, stopping here\n'

@@ -221,9 +221,13 @@ not your own. Use `buildah`, which builds daemonlessly:
     buildah bud -t myapp:latest .              # run in the project directory
     buildah push myapp:latest ghcr.io/you/myapp:latest
 
-- Storage is `vfs` (baked into `/etc/containers/storage.conf`, not a choice), so
-  plain `buildah bud` works. If a `RUN` step fails on namespaces, retry with
-  `--isolation chroot`.
+- Storage is `overlay` (baked into `/etc/containers/storage.conf`), so plain
+  `buildah bud` works and unchanged layers are shared. If a `RUN` step fails on
+  namespaces, retry with `--isolation chroot`.
+- Local images are bounded: `ship` keeps `:latest` plus the last `KEEP_SHA`
+  commit tags and prunes the rest. `ship --reap` does that on its own, and
+  `buildah rmi --prune` clears dangling layers. Do not let the store grow
+  unbounded — it is a bind mount, not free space.
 - `docker`, `docker compose` and `podman` are **not** available. Build an image
   instead of using a project's `docker-compose.yml`, or run the services as
   processes.
