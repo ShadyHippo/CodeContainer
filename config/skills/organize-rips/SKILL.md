@@ -7,14 +7,16 @@ description: Turn raw disc rips (DVD, Blu-ray, 4K UHD) into AV1 Jellyfin entries
 
 Raw rips → finished library entries. Working out what was done to a recording is
 the job; the user should not have to explain their own discs. Every title —
-feature or extra — gets the same treatment.
+feature or extra — gets the same standard, though the class ladder still differs.
 
 ## Contract
 
-- **AV1 only.** If a source cannot be AV1, stop and say so.
-- **Smaller than the source** is the target. If no transparent encode beats the
-  source, remux. If transparency or motion requires a larger AV1, take it and
-  say why. Never ship a worse file to win bytes.
+- **AV1 only**, except a recorded remux of an already-efficient source (a
+  remux keeps the source codec; say so).
+- **Smaller than the source** is the target, but quality outranks it: if no
+  transparent encode beats the source, remux; if transparency or motion
+  requires a larger AV1, take it and say why. Never ship a worse file to win
+  bytes.
 - **Visibly lossless or better.** No banding, blocking, ringing, smeared grain.
 - **No interlace artifacts.** Combing, residual fields and wrong cadence fail.
   Visible half-rate motion fails; invisible motion loss on static content does
@@ -102,7 +104,10 @@ extra, ~2 h with chapters = play-all. `extras/` can hold the real episodes.
 **Interlaced bracket.** Encode both `bwdif=mode=send_frame` (29.97/25) and
 `bwdif=mode=send_field` (59.94/50) at matched quality. Take the smaller only if
 the motion loss is invisible on the worst motion frames; otherwise take field
-rate. Same rule for features and extras: content decides, not the label.
+rate. Same rule for features and extras: content decides, not the label. This
+is two full encodes plus two references: model the scratch before starting; if
+the reserve cannot hold it, bracket a representative 2–4 min sample and record
+that the full title was not bracketed.
 
 **Retiming is whole-file.** If video timing changes (PAL slow-down/pitch, VFR →
 CFR, a cadence fix that changes duration), audio must be tempo-shifted
@@ -122,13 +127,12 @@ that fixes the diagnosis.
 3. Bracket the class ladder: hardware **and** SVT-AV1 at matched quality.
    Interlaced titles also bracket frame rate vs field rate. Extend down until
    one passes with margin or size stops falling.
-4. **Validate the measurement before judging.** Encode a lossless control
-   (`libx264 -qp 0`), score it and score the source against itself. Force both
-   sides to one timebase with PTS = frame index (`settb=1/1000,setpts=N`); a
-   frame-paired metric that pairs by timestamp compares neighbours. If control
-   and self-comparison differ by more than 0.1 mean or 0.5 p1, the pipeline is
-   broken — fix it before accepting or rejecting anything. Report the content's
-   ceiling next to every score.
+4. **Validate the measurement before judging.** Run `discforge validate SRC`
+   (or the equivalent: a lossless control scored against the source, and the
+   source against itself). It forces PTS = frame index, so frame N is compared
+   with frame N. If control and self differ by more than 0.1 mean or 0.5 p1,
+   the pipeline is broken — fix it before accepting or rejecting anything.
+   Report the content's ceiling next to every score.
 5. Score: structure, VMAF, worst frames by eye at 1:1, butteraugli last.
 6. If a sub-score fails, push quality and re-measure. No response = measurement
    artefact, not bitrate — record the exception, never inflate the file.
@@ -140,9 +144,11 @@ that fixes the diagnosis.
 ## Acceptance
 
 - **VMAF mean ≥96** against a validated pipeline. **p1 is a tripwire, not a pass
-  line:** 85–92 with mean ≥96, clean structure and clean worst frames is a
-  recorded `p1-exception`; analogue-grain DVD accepts mean ≥96 and p1 ≥89. Below
-  85, inspect the file before deciding.
+  line:** 85–92 is a recorded `p1-exception` only with mean ≥96, clean
+  structure, clean worst frames at 1:1, *and* measured non-responsiveness to a
+  quality step. Analogue-grain DVD may accept p1 ≥89 under the same evidence.
+  Below 85, inspect before deciding. No exception without both the frames and
+  the responsiveness evidence.
 - **DVD:** no banding on a zoomed gradient; no new blocking/ringing; interlace
   resolved. butteraugli 1.7–2.0 is normal — it penalises removing the source's
   noise.
@@ -171,8 +177,10 @@ that fixes the diagnosis.
   verdict.
 - Fallback: hardware → hardware one step higher → software at matched quality →
   remux. Record the rung and why.
-- True 50/60i needs field-rate output; `send_frame` halves motion. `discforge`
-  hardcodes `send_frame`; add a `--deint field` mode so the branch is real.
+- True 50/60i needs field-rate output; `send_frame` halves motion. Use
+  `--action deinterlace --deint field` (2× frames, 50/59.94p) and audit with the
+  same `--deint` (or let the sidecar record it). `--deint field` on any other
+  action is an error.
 
 ## Run
 
@@ -205,6 +213,11 @@ field-rate reference, never across modes.
 resolution/SAR, audio and subtitle counts, duration, residual interlace and new
 freezes. The gate's configuration is part of the record: freeze 2.0 s, 15 s
 interlace tiles at 0.95 combed / 0.15 repeated fields, VMAF subsample 4.
+
+`discforge` pairs VMAF/XPSNR by frame index and implements the p1 tripwire:
+`status=p1_exception` is a numeric pass that still requires worst frames and
+non-responsiveness evidence (the JSON carries `requires`). Adjudication and plan
+accounting are the runner's responsibility, not the audit's.
 
 Perceptual: VMAF for gross fidelity (necessary, not sufficient); butteraugli as
 a tiebreaker with the class rule above; a lossless control must match the source

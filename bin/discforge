@@ -15,10 +15,12 @@ Subcommands:
     classify   idet sampling -> progressive / telecined / interlaced-video
     encode     build and run the ffmpeg command, write a job sidecar
     audit      gate an output against its source (fps, interlace, VMAF/XPSNR)
+    validate   prove the measurement pipeline (lossless control vs self)
     tmdb       thin TMDB lookup for show/season/movie metadata and runtimes
 
-Exit codes: 0 ok / 1 encode or audit failed the gate / 2 usage or environment
-error (missing tool, unreadable file, bad arguments).
+Exit codes: 0 ok (including a recorded p1-exception) / 1 encode or audit failed
+the gate / 2 usage or environment error (missing tool, unreadable file, bad
+arguments).
 """
 
 from __future__ import annotations
@@ -412,6 +414,18 @@ FILTER_CHAINS = {
     ],
 }
 
+
+def filter_chain(action: str, deint: str = "frame") -> list[str]:
+    """Resolve the action's chain, including the deinterlace output mode.
+
+    send_frame keeps the source frame count and discards half the motion;
+    send_field emits one full frame per field (2x the frames) and preserves it.
+    """
+    if action == "deinterlace":
+        mode = "send_field" if deint == "field" else "send_frame"
+        return [f"bwdif=mode={mode}:parity=auto:deint=all"]
+    return list(FILTER_CHAINS.get(action, []))
+
 DENOISE = {
     "none": [],
     "light": ["hqdn3d=1.5:1.0:6.0:4.5"],
@@ -425,6 +439,7 @@ def build_encode_command(
     *,
     rate: str | None = None,
     action: str,
+    deint: str = "frame",
     encoder: str,
     quality: int,
     preset: str | None,
@@ -442,7 +457,7 @@ def build_encode_command(
 ) -> list[str]:
     cmd = [which("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-i", src]
 
-    video_filters = list(FILTER_CHAINS.get(action, []))
+    video_filters = filter_chain(action, deint)
     video_filters += list(DENOISE.get(denoise, []))
     if extra_vf:
         video_filters += extra_vf
@@ -547,6 +562,10 @@ def cmd_encode(args: argparse.Namespace) -> int:
     if args.remux and (args.denoise != "none" or args.vf):
         die("--remux copies the streams; --denoise and --vf cannot apply")
 
+    deint = args.deint
+    if deint == "field" and action != "deinterlace":
+        die("--deint field requires --action deinterlace")
+
     src_profile = profile(args.src)
     measured = src_profile["video"].get("fps_measured")
     rate = None
@@ -569,6 +588,10 @@ def cmd_encode(args: argparse.Namespace) -> int:
         # A copy cannot retime; `-r` on a copied stream only rewrites the
         # declared rate, which would make the container lie about its cadence.
         rate = None
+    if action == "deinterlace" and deint == "field":
+        # bwdif send_field sets the doubled output rate itself; a telecine
+        # rate fix here would fight it and drop frames.
+        rate = None
 
     metadata: dict[str, str] = {}
     for item in args.meta or []:
@@ -580,6 +603,7 @@ def cmd_encode(args: argparse.Namespace) -> int:
     cmd = build_encode_command(
         args.src, args.dst,
         action="none" if args.remux else action,
+        deint=deint,
         encoder=args.encoder, quality=args.quality, preset=args.preset,
         rate=rate,
         denoise=args.denoise, audio=args.audio, vaapi_device=args.vaapi_device,
@@ -594,6 +618,7 @@ def cmd_encode(args: argparse.Namespace) -> int:
         "source": profile(args.src),
         "fingerprint": quick_fingerprint(args.src),
         "action": "none" if args.remux else action,
+        "deint": deint,
         "rate": rate,
         "denoise": args.denoise,
         "vf": list(args.vf or []),
@@ -723,8 +748,11 @@ def run_vmaf(ref_filters: str, out_path: str, src_path: str, subsample: int) -> 
     log_fd, log_path = tempfile.mkstemp(suffix=".vmaf.json")
     os.close(log_fd)
     chain_parts = []
-    chain_parts.append("[0:v]setpts=PTS-STARTPTS,format=yuv420p[dist]")
-    chain_parts.append("[1:v]setpts=PTS-STARTPTS,format=yuv420p[ref]")
+    # Pair frame N with frame N, not with whatever the container timestamps
+    # happen to align. Soft-telecined and DVD-era muxes carry jittered PTS; a
+    # pixel-identical control scored 81/0 under PTS pairing and 99.4 by index.
+    chain_parts.append("[0:v]settb=1/1000,setpts=N,format=yuv420p[dist]")
+    chain_parts.append("[1:v]settb=1/1000,setpts=N,format=yuv420p[ref]")
     chain_parts.append(
         f"[dist][ref]libvmaf={vmaf_model_arg()}:n_threads=8:"
         f"n_subsample={max(1, subsample)}:log_fmt=json:log_path={log_path}")
@@ -771,8 +799,8 @@ def run_xpsnr(out_path: str, src_path: str, ref_filters: str) -> dict | None:
         ref_path = materialise_reference(src_path, ref_filters)
         if not ref_path:
             return None
-    chain = "[0:v]setpts=PTS-STARTPTS,format=yuv420p[dist]"
-    chain += ";[1:v]setpts=PTS-STARTPTS,format=yuv420p[ref]"
+    chain = "[0:v]settb=1/1000,setpts=N,format=yuv420p[dist]"
+    chain += ";[1:v]settb=1/1000,setpts=N,format=yuv420p[ref]"
     chain += ";[dist][ref]xpsnr"
     try:
         proc = run([
@@ -857,12 +885,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
                or out_profile["video"]["fps"] or 0)
 
     action = args.action or sidecar.get("action") or "none"
+    deint = args.deint or sidecar.get("deint") or "frame"
     # The reference must pass through the SAME chain the encode used, denoise
     # included. Scoring a denoised encode against an un-denoised reference
     # guarantees a low VMAF and would quarantine perfectly good files.
     ref_filters = args.ref_filters or ""
     if not ref_filters and action in FILTER_CHAINS:
-        chain = list(FILTER_CHAINS[action])
+        chain = filter_chain(action, deint)
         chain += list(DENOISE.get(sidecar.get("denoise") or "none", []))
         # Any --vf the encode applied is part of the chain too; omitting it
         # would compare against a reference that never had the filter.
@@ -882,6 +911,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         "size_in": src_profile["size"],
         "size_out": out_profile["size"],
         "action": action,
+        "deint": deint,
     }
 
     # --- expected frame count ------------------------------------------------
@@ -897,6 +927,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
         factor = 0.8 if 29.0 <= src_fps <= 30.5 else 1.0
         expected = round(src_frames * factor)
         metrics["ivtc_expected_factor"] = factor
+    elif action == "deinterlace" and deint == "field":
+        factor = 2.0
+        expected = round(src_frames * factor)
+        metrics["deint_expected_factor"] = factor
     else:
         expected = src_frames
     tolerance = max(2, int(expected * 0.002))
@@ -922,6 +956,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
             reasons.append(
                 f"IVTC on a {src_fps:.3f} fps source should give "
                 f"{src_fps * factor:.3f} fps, output is {out_fps:.3f}")
+    elif action == "deinterlace" and deint == "field":
+        if abs(out_fps - src_fps * 2.0) > 0.5:
+            reasons.append(
+                f"field-rate deinterlace on a {src_fps:.3f} fps source should "
+                f"give {src_fps * 2.0:.3f} fps, output is {out_fps:.3f}")
     elif abs(out_fps - src_fps) > 0.2:
         reasons.append(f"fps {out_fps:.3f} != source {src_fps:.3f}")
 
@@ -1041,8 +1080,22 @@ def cmd_audit(args: argparse.Namespace) -> int:
         metrics["vmaf"] = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in vmaf.items()}
         if args.vmaf_min is not None and vmaf["mean"] < args.vmaf_min:
             reasons.append(f"VMAF mean {vmaf['mean']:.2f} < {args.vmaf_min}")
+        # p1 is a tripwire, not a pass line. A p1 between the tripwire and the
+        # pass line with a passing mean is a numeric exception the runner must
+        # back with worst frames and a non-responsiveness check; below the
+        # tripwire it is a real failure.
         if args.vmaf_p1_min is not None and vmaf["p1"] < args.vmaf_p1_min:
-            reasons.append(f"VMAF p1 {vmaf['p1']:.2f} < {args.vmaf_p1_min}")
+            if (vmaf["p1"] >= args.vmaf_p1_tripwire
+                    and vmaf["mean"] >= (args.vmaf_min or 0.0)):
+                metrics["p1_exception"] = {
+                    "p1": round(vmaf["p1"], 3),
+                    "pass_line": args.vmaf_p1_min,
+                    "tripwire": args.vmaf_p1_tripwire,
+                    "mean": round(vmaf["mean"], 3),
+                    "requires": "worst frames at 1:1 and measured non-responsiveness",
+                }
+            else:
+                reasons.append(f"VMAF p1 {vmaf['p1']:.2f} < {args.vmaf_p1_tripwire}")
     else:
         if vmaf_attempted:
             metrics["vmaf_error"] = "libvmaf ran but produced no score (frame mismatch or bad filter chain)"
@@ -1057,8 +1110,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
         else:
             reasons.append("no quality metric could be computed (VMAF and XPSNR both failed)")
 
+    passed = not reasons
+    status = "pass" if passed else "fail"
+    if passed and metrics.get("p1_exception"):
+        status = "p1_exception"
     verdict = {
-        "pass": not reasons,
+        "pass": passed,
+        "status": status,
         "reasons": reasons,
         "metrics": metrics,
         "source": args.src,
@@ -1069,6 +1127,84 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
     print(json.dumps(verdict, indent=2))
     return 0 if verdict["pass"] else 1
+
+
+# --------------------------------------------------------------------------- #
+# measurement validation
+# --------------------------------------------------------------------------- #
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    """Control + self-comparison: prove the scoring pipeline before judging.
+
+    A lossless control of a source segment must score the same as the source
+    against itself. If it does not, the pairing is wrong (usually PTS jitter),
+    and every score in the batch is untrustworthy.
+    """
+    if not os.path.isfile(args.file):
+        die(f"no such file: {args.file}")
+
+    prof = profile(args.file)
+    duration = prof["duration"] or 0.0
+    start = args.start if args.start is not None else max(0.0, duration * 0.4)
+    seconds = min(args.seconds, max(1.0, duration - start))
+    if seconds < 1.0:
+        die("not enough media to validate")
+
+    fd, sample = tempfile.mkstemp(suffix=".validate-src.mkv")
+    os.close(fd)
+    fd, control = tempfile.mkstemp(suffix=".validate-control.mkv")
+    os.close(fd)
+    try:
+        # Copy the segment so its original timestamps (and any jitter) survive.
+        proc = run([
+            which("ffmpeg"), "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-ss", f"{start:.3f}", "-t", f"{seconds:.3f}", "-i", args.file,
+            "-map", "0:v:0", "-an", "-sn", "-dn", "-c", "copy", sample,
+        ])
+        if proc.returncode != 0:
+            die(f"could not cut validation sample: {proc.stderr.strip()[:300]}")
+
+        # Lossless control (ffv1 keeps every decoded pixel).
+        proc = run([
+            which("ffmpeg"), "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-i", sample, "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-c:v", "ffv1", "-level", "3", "-g", "1", control,
+        ])
+        if proc.returncode != 0:
+            die(f"could not build lossless control: {proc.stderr.strip()[:300]}")
+
+        control_score = run_vmaf("", control, sample, 1)
+        self_score = run_vmaf("", sample, sample, 1)
+        if not control_score or not self_score:
+            die("libvmaf is unavailable or produced no score")
+    finally:
+        for path in (sample, control):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    d_mean = abs(control_score["mean"] - self_score["mean"])
+    d_p1 = abs(control_score["p1"] - self_score["p1"])
+    ok = d_mean <= 0.1 and d_p1 <= 0.5
+    result = {
+        "file": args.file,
+        "start": round(start, 3),
+        "seconds": round(seconds, 3),
+        "control": control_score,
+        "self": self_score,
+        "delta": {"mean": round(d_mean, 3), "p1": round(d_p1, 3)},
+        "pass": ok,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"validate: control mean {control_score['mean']:.2f}, "
+            f"self {self_score['mean']:.2f}, "
+            f"delta {d_mean:.2f} mean / {d_p1:.2f} p1 -> "
+            f"{'PASS' if ok else 'FAIL (pairing or encoder is wrong)'}")
+    return 0 if ok else 1
 
 
 # --------------------------------------------------------------------------- #
@@ -1200,6 +1336,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("dst")
     p.add_argument("--action", default="auto",
                    choices=["auto", "none", "ivtc", "ivtc_hybrid", "deinterlace"])
+    p.add_argument("--deint", default="frame", choices=["frame", "field"],
+                   help="deinterlace output: frame (send_frame, 1x) or field "
+                        "(send_field, 2x; preserves motion)")
     p.add_argument("--encoder", default="av1_vaapi",
                    choices=["av1_vaapi", "svtav1", "x265", "x264"])
     p.add_argument("--quality", type=int, default=24,
@@ -1230,12 +1369,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("out")
     p.add_argument("--action", default=None, choices=list(FILTER_CHAINS),
                    help="filter chain used for encoding (default: from sidecar)")
+    p.add_argument("--deint", default=None, choices=["frame", "field"],
+                   help="deinterlace mode used (default: from sidecar)")
     p.add_argument("--ref-filters", default=None,
                    help="filters to apply to the reference before comparison")
-    p.add_argument("--vmaf-min", type=float, default=95.0,
-                   help="mean VMAF floor (default 95; pass 0 to disable)")
-    p.add_argument("--vmaf-p1-min", type=float, default=90.0,
-                   help="1st-percentile VMAF floor (default 90; 0 disables)")
+    p.add_argument("--vmaf-min", type=float, default=96.0,
+                   help="mean VMAF floor (default 96; pass 0 to disable)")
+    p.add_argument("--vmaf-p1-min", type=float, default=92.0,
+                   help="1st-percentile VMAF pass line (default 92; 0 disables)")
+    p.add_argument("--vmaf-p1-tripwire", type=float, default=85.0,
+                   help="below this p1 is a hard failure; between it and the "
+                        "pass line it is a recorded p1-exception (default 85)")
     p.add_argument("--xpsnr-min", type=float, default=36.0,
                    help="XPSNR y floor when VMAF is unavailable (default 36)")
     p.add_argument("--subsample", type=int, default=4)
@@ -1252,6 +1396,13 @@ def main(argv: list[str] | None = None) -> int:
                    help="job sidecar written by encode (default <out>.job.json)")
     p.add_argument("--json", default=None)
     p.set_defaults(func=cmd_audit)
+
+    p = sub.add_parser("validate", help="validate the measurement pipeline (control + self)")
+    p.add_argument("file")
+    p.add_argument("--seconds", type=float, default=120.0)
+    p.add_argument("--start", type=float, default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_validate)
 
     p = sub.add_parser("tmdb", help="TMDB lookups")
     p.add_argument("kind", choices=["show", "season", "movie"])
