@@ -52,7 +52,7 @@ const CONFIG = {
 // ceiling; contributor models are never selected.
 const PINNED = (
   process.env.COUNCIL_PINNED ||
-  "opencode-go/glm-5.3-flash,opencode-go/deepseek-v4.1-flash,opencode-go/mimo-v2.6-flash"
+  "opencode-go/glm-5.3,opencode-go/deepseek-v4.1-flash,opencode-go/mimo-v2.6-flash"
 )
   .split(",")
   .map((s) => s.trim())
@@ -824,7 +824,7 @@ roster
   Intersects the models this install can call (\`opencode models\`) with models.dev
   pricing, keeps the ones that are free or at/below the blended $/Mtok ceiling,
   prefers free, takes one per family, and caches the pick for 12h in
-  ~/.config/council/roster.json. The three pinned models (GLM 5.3 Flash,
+  ~/.config/council/roster.json. The three pinned models (GLM 5.3,
   DeepSeek V4.1 Flash, MiMo v2.6 Flash) are always included when callable;
   contributor models are never selected.
 
@@ -840,7 +840,7 @@ run
 
 env
   COUNCIL_PROVIDERS   comma list, default "opencode-go"
-  COUNCIL_PINNED      comma list; default GLM 5.3 Flash, DeepSeek V4.1 Flash, MiMo v2.6 Flash
+  COUNCIL_PINNED      comma list; default GLM 5.3, DeepSeek V4.1 Flash, MiMo v2.6 Flash
   COUNCIL_CEILING     blended $/Mtok ceiling, default 0.6
   COUNCIL_THRESHOLD   unanimity score, default 9
   COUNCIL_ROUNDS      default 4

@@ -161,7 +161,7 @@ built or deployed — is the `prep-it` skill ("prep it").
 
 When the user wants **more opinions** — launch copy, a plan, a review, a
 trade-off call — that is the `council` skill. Three free-or-near-free models —
-GLM 5.3 Flash, DeepSeek V4.1 Flash and MiMo v2.6 Flash — review the work or
+GLM 5.3, DeepSeek V4.1 Flash and MiMo v2.6 Flash — review the work or
 grade answers, the agent fixes what they flag, and the loop repeats until every
 member scores 9/10 or better or the run plateaus. Members run as subagents on
 this agent's own provider; review members are read-only. There is no spend cap,

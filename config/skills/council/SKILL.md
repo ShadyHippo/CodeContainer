@@ -1,6 +1,6 @@
 ---
 name: council
-description: Run a review or hill climb through three models — GLM 5.3 Flash, DeepSeek V4.1 Flash and MiMo v2.6 Flash — and loop until every member scores the work 9/10 or better, or the run plateaus. The members are free or near-free, so rounds cost pennies and there is no spend cap. Trigger this if the user says "council", "council this", "put it past the council", "have the council grade/improve X", or asks for multi-model review before committing to an answer.
+description: Run a review or hill climb through three models — GLM 5.3, DeepSeek V4.1 Flash and MiMo v2.6 Flash — and loop until every member scores the work 9/10 or better, or the run plateaus. The members are free or near-free, so rounds cost pennies and there is no spend cap. Trigger this if the user says "council", "council this", "put it past the council", "have the council grade/improve X", or asks for multi-model review before committing to an answer.
 ---
 
 # Council
@@ -22,7 +22,7 @@ not three checkpoints of one model:
 
 | Seat | Model |
 | --- | --- |
-| 1 | `opencode-go/glm-5.3-flash` |
+| 1 | `opencode-go/glm-5.3` |
 | 2 | `opencode-go/deepseek-v4.1-flash` |
 | 3 | `opencode-go/mimo-v2.6-flash` |
 
@@ -90,7 +90,7 @@ Rounds: 2
 
 | Member | Round 1 | Round 2 |
 | --- | --- | --- |
-| GLM 5.3 Flash | 7/10 | 9/10 |
+| GLM 5.3 | 7/10 | 9/10 |
 | DeepSeek V4.1 Flash | 8/10 | 10/10 |
 | MiMo v2.6 Flash | 7/10 | 9/10 |
 ```

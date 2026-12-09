@@ -415,7 +415,7 @@ seats, one per model family —
 
 | Seat | Model |
 | --- | --- |
-| 1 | GLM 5.3 Flash |
+| 1 | GLM 5.3 |
 | 2 | DeepSeek V4.1 Flash |
 | 3 | MiMo v2.6 Flash |
 
