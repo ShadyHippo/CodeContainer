@@ -115,17 +115,23 @@ When the user gives a date for something ("we're going on the 14th"), use
 
 ## Report
 
-`notes report` prints the brief. Post it verbatim — do not summarise, reorder,
-or add commentary. For a scheduled morning run:
+`notes report` prints the brief as markdown, already shaped for the thread. Post
+it as-is — do not summarise, reorder, add commentary, or wrap it in a code
+fence. The formatting *is* the brief: a fence turns every row back into a
+fixed-width line that the reader cannot align on a phone.
+
+For a scheduled morning run:
 
 ```
 notes deliver --date <today>      # prints the artifact, or "owned by another run"
-# post the output verbatim
+# post the output as-is
 notes delivered --date <today> --thread <this thread id>
 ```
 
 If `notes deliver` prints `owned by another run`, post nothing and end.
 If it fails, run `notes failed --date <today>` and post the error once.
+`notes report --format text` still prints the old terminal columns; the
+scheduled run must not use it.
 
 ## Hard rules
 
