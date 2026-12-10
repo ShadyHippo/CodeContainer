@@ -22,6 +22,8 @@
 # /root/go/bin, because /root/go is a bind mount at runtime and would hide them.
 # =============================================================================
 FROM ubuntu:26.04 AS gotools
+# builder stages do not inherit the final stage's ENV
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
 ARG GO_VERSION=latest
 RUN set -eux; \
     apt-get update; \
@@ -59,6 +61,7 @@ RUN set -eux; \
 # can never silently fall back to a weaker metric because of a broken image.
 ###############################################################################
 FROM ubuntu:26.04 AS vmaf
+ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
 ARG VMAF_VERSION=3.0.0
 ARG FFMPEG_VERSION=8.0.1
 RUN set -eux; \
@@ -180,9 +183,14 @@ RUN set -eux; \
     # --- media + docs ---------------------------------------------------------
         imagemagick ffmpeg graphviz pandoc qpdf poppler-utils ghostscript \
         texlive-latex-base texlive-latex-recommended texlive-fonts-recommended \
-    # --- GPU video: hardware transcode. /dev/dri is passed in at runtime. ------
+    # --- GPU access: video transcode AND compute. /dev/dri is passed in at
+    #     runtime. VA-API covers encode/decode; the Vulkan ICD is what GPU
+    #     inference (llama.cpp, Blender) actually needs, and without it the
+    #     failure mode is a confusing "no GPU backend" rather than a driver
+    #     error. vulkan-tools supplies vulkaninfo for diagnosis.
         vainfo libva-drm2 intel-media-va-driver-non-free i965-va-driver \
-        mesa-libgallium mediainfo mkvtoolnix \
+        mesa-libgallium mesa-vulkan-drivers vulkan-tools \
+        mediainfo mkvtoolnix \
     # --- daemonless image building. No docker socket, ever. Requires the
     #     container to run with security_opt: seccomp=unconfined. -------------
     #     netavark/aardvark-dns are Recommends we would otherwise skip, and
@@ -211,6 +219,40 @@ RUN set -eux; \
     # --- dropbear stays unavailable; openssh is allowed (installed above) ------
     printf 'Package: dropbear dropbear-bin\nPin: release *\nPin-Priority: -1\n' > /etc/apt/preferences.d/99-no-ssh; \
     # --- cleanup ---------------------------------------------------------------
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /var/cache/apt/*
+
+# =============================================================================
+# 1b. Intel GPU compute: Level Zero + oneAPI
+# =============================================================================
+# Vulkan (above, from Ubuntu) is what GPU inference uses by default. This layer
+# adds Intel's own compute stack, which is what SYCL engines need.
+# Provenance matters here: the Level Zero loader/driver, the OpenCL ICD and the
+# ocloc AOT compiler come from Ubuntu universe (26.05, Battlemage-capable) --
+# the Intel repo below carries only the intel-oneapi-* compiler/MKL stack.
+#   * libze1 / libze-intel-gpu1 - the Level Zero loader and Intel GPU driver
+#   * intel-opencl-icd          - OpenCL, for tools that predate Level Zero
+#   * intel-ocloc               - AOT compiler; required to build SYCL kernels
+#                                 ahead of time for Battlemage (bmg-g21/g31)
+#   * runtime-*                 - what a PREBUILT SYCL binary needs to run
+#   * compiler-dpcpp-cpp + mkl-devel - what a SYCL engine needs to be BUILT
+#                                 (Strata's Intel engine for the B580 is a
+#                                 source build; no Docker here, so build natively)
+# About 6 GB. Sources oneAPI with: . /opt/intel/oneapi/setvars.sh
+RUN set -eux; \
+    wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+        | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg; \
+    echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+        > /etc/apt/sources.list.d/oneAPI.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        libze1 libze-intel-gpu1 intel-opencl-icd intel-ocloc \
+        intel-oneapi-runtime-dpcpp-cpp intel-oneapi-runtime-dnnl intel-oneapi-runtime-mkl \
+        intel-oneapi-compiler-dpcpp-cpp intel-oneapi-mkl-devel; \
+    # --- smoke: the loader must resolve and the compiler must exist ------------
+    ldconfig -p | grep -q libze_loader; \
+    ls /opt/intel/oneapi/compiler/*/bin/icpx >/dev/null; \
+    command -v ocloc; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /var/cache/apt/*
 

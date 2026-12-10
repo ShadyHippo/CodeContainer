@@ -552,7 +552,8 @@ VS Code's remote server lives in `~/.vscode-server`, symlinked here to
 
 ## What's inside
 
-Ubuntu 26.04 LTS. Roughly 5.9 GB unpacked.
+Ubuntu 26.04 LTS. Roughly 14.4 GB unpacked (~6 GB of it the Intel oneAPI
+SYCL toolchain, so a SYCL engine can be built on the B580 in-image).
 
 | Area        | Included                                                              |
 | ----------- | --------------------------------------------------------------------- |
@@ -564,6 +565,7 @@ Ubuntu 26.04 LTS. Roughly 5.9 GB unpacked.
 | Databases   | PostgreSQL 18, MariaDB 11, Redis 8, SQLite (run as processes)         |
 | Docs/media  | Pandoc, Typst, TeX Live, ImageMagick, ffmpeg, Graphviz                |
 | GPU video   | ffmpeg with vaapi/qsv/nvenc + PSNR/SSIM/XPSNR; `ffmpeg-vmaf` (libvmaf 3 built in-image) for perceptual scoring; `mediainfo`, `mkvtoolnix`, `vainfo`. Pass `/dev/dri` for hardware transcode. |
+| GPU compute | Vulkan (`mesa-vulkan-drivers` + `vulkaninfo`) for llama.cpp and other GPU inference, and Intel's Level Zero / oneAPI stack (`libze1`, `libze-intel-gpu1`, `intel-opencl-icd`, `intel-ocloc`, DPC++ + oneMKL) so SYCL engines can be built and run. Source oneAPI with `. /opt/intel/oneapi/setvars.sh`; build for Battlemage with `-DSTRATA_SYCL_AOT=bmg-g21`. |
 | Disc rips   | `discforge` — probe, interlace classification, encode, and an audit gate (VMAF/fps/tracks/interlace) for turning ARM rips into a Jellyfin library. See the `organize-rips` skill. |
 | Build/push  | `buildah` — daemonless image builds and pushes. **No docker socket, ever.** Needs `security_opt: seccomp=unconfined`. |
 | LSPs        | rust-analyzer, gopls, clangd, lua-language-server, typescript-language-server, pyright, bash/yaml/json/html/css/tailwind/dockerfile |
@@ -581,7 +583,7 @@ docker compose build --build-arg NODE_MAJOR=24
 
 Or push to `main`/`master` and let GitHub Actions publish to GHCR.
 
-**Prefer building on the host.** The image is ~7.9 GB unpacked and GitHub's
+**Prefer building on the host.** The image is ~14.4 GB unpacked and GitHub's
 Actions cache limit is 10 GB per repository, so CI caching for an image this size
 is ineffective and the runner can run short on disk. The workflow is there, but
 local builds are more reliable.
@@ -592,7 +594,7 @@ If you pull from GHCR instead of building, the package is private by default —
 ## Repository layout
 
 ```
-Dockerfile                 the image (one cleaned apt layer + per-runtime layers)
+Dockerfile                 the image (distro apt layer + oneAPI layer, each cleaned in place)
 entrypoint.sh              clears scratch, seeds agent rules, starts the services
 compose.example.yaml       committed template  (copy to compose.yaml)
 compose.yaml               YOUR config - gitignored, never committed
