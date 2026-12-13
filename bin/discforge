@@ -15,6 +15,7 @@ Subcommands:
     classify   idet sampling -> progressive / telecined / interlaced-video
     encode     build and run the ffmpeg command, write a job sidecar
     audit      gate an output against its source (fps, interlace, VMAF/XPSNR)
+               and, by default, record motion-binned VMAF and flat-area flicker
     validate   prove the measurement pipeline (lossless control vs self)
     tmdb       thin TMDB lookup for show/season/movie metadata and runtimes
 
@@ -736,17 +737,28 @@ def materialise_reference(src_path: str, ref_filters: str) -> str | None:
     return path
 
 
-def run_vmaf(ref_filters: str, out_path: str, src_path: str, subsample: int) -> dict | None:
+def run_vmaf(ref_filters: str, out_path: str, src_path: str, subsample: int,
+             *, ref_path: str | None = None, log_path: str | None = None,
+             keep_log: bool = False) -> dict | None:
+    """Score the output against the reference.
+
+    ref_path/log_path let the caller share one materialised reference and one
+    per-frame log across VMAF and the motion report; keep_log leaves the log on
+    disk so its per-frame VMAF and integer_motion2 survive the run.
+    """
     binary = vmaf_binary()
     if not binary:
         return None
-    ref_path = None
-    if ref_filters:
+    own_ref = False
+    if ref_path is None and ref_filters:
         ref_path = materialise_reference(src_path, ref_filters)
         if not ref_path:
             return None
-    log_fd, log_path = tempfile.mkstemp(suffix=".vmaf.json")
-    os.close(log_fd)
+        own_ref = True
+    caller_log = log_path is not None
+    if log_path is None:
+        log_fd, log_path = tempfile.mkstemp(suffix=".vmaf.json")
+        os.close(log_fd)
     chain_parts = []
     # Pair frame N with frame N, not with whatever the container timestamps
     # happen to align. Soft-telecined and DVD-era muxes carry jittered PTS; a
@@ -763,7 +775,7 @@ def run_vmaf(ref_filters: str, out_path: str, src_path: str, subsample: int) -> 
             "-lavfi", ";".join(chain_parts), "-f", "null", "-",
         ])
     finally:
-        if ref_path:
+        if own_ref and ref_path:
             try:
                 os.unlink(ref_path)
             except OSError:
@@ -776,10 +788,11 @@ def run_vmaf(ref_filters: str, out_path: str, src_path: str, subsample: int) -> 
     except (OSError, json.JSONDecodeError):
         return None
     finally:
-        try:
-            os.unlink(log_path)
-        except OSError:
-            pass
+        if not keep_log and not caller_log:
+            try:
+                os.unlink(log_path)
+            except OSError:
+                pass
 
     frames = [f["metrics"]["vmaf"] for f in data.get("frames", []) if "vmaf" in f.get("metrics", {})]
     pooled = (data.get("pooled_metrics") or {}).get("vmaf", {})
@@ -790,7 +803,210 @@ def run_vmaf(ref_filters: str, out_path: str, src_path: str, subsample: int) -> 
         "p5": percentile(frames, 5),
         "frames": len(frames),
         "model": os.path.basename(vmaf_model_path() or "vmaf_v0.6.1"),
+        **({"log_path": log_path} if keep_log else {}),
     }
+
+
+def motion_bins(metrics_frames: list[dict], bins: int = 4) -> dict:
+    """Per-bin VMAF by reference motion, read from the same libvmaf log.
+
+    VMAF's own `integer_motion2` feature is the motion axis, so this costs no
+    second decode. Recorded, never gated: on flat CG the busiest frames score
+    *higher* than the stillest because motion masks error, so only a collapse
+    (busiest mean below the stillest, or a clearly negative correlation) is a
+    signal. p1 is deliberately not the comparison — busy scenes have a wider
+    spread and a p1 test false-fires on grain.
+    """
+    pairs = [(m.get("integer_motion2"), m.get("vmaf")) for m in metrics_frames]
+    pairs = [(mo, v) for mo, v in pairs if mo is not None and v is not None]
+    if len(pairs) < bins * 4:
+        return {"note": "too few frames for motion bins", "frames": len(pairs)}
+    # Rank-based bins, not value-based cuts. integer_motion2 ties hard at 0 on
+    # animation holds and credits; a percentile cut puts every tied frame in
+    # the same bin and can leave the stillest bin empty, which used to skip the
+    # collapse check altogether. Equal counts per bin cannot do that.
+    pairs.sort(key=lambda p: p[0])
+    motion = [p[0] for p in pairs]
+    scores = [p[1] for p in pairs]
+    labels = ["stillest", "low", "mid", "busiest"] if bins == 4 else [
+        f"bin{i}" for i in range(bins)]
+    total = len(pairs)
+    grouped: list[list[float]] = [
+        [v for _, v in pairs[i * total // bins:(i + 1) * total // bins]]
+        for i in range(bins)]
+    out = {}
+    for label, values in zip(labels, grouped):
+        if not values:
+            out[label] = {"frames": 0}
+            continue
+        out[label] = {
+            "frames": len(values),
+            "vmaf_mean": round(statistics.fmean(values), 3),
+            "vmaf_p1": round(percentile(values, 1), 3),
+        }
+    mean_motion = statistics.fmean(motion)
+    mean_vmaf = statistics.fmean(scores)
+    var_motion = sum((m - mean_motion) ** 2 for m in motion)
+    var_vmaf = sum((v - mean_vmaf) ** 2 for v in scores)
+    if var_motion and var_vmaf:
+        covariance = sum((m - mean_motion) * (v - mean_vmaf) for m, v in pairs)
+        correlation = covariance / math.sqrt(var_motion * var_vmaf)
+    else:
+        correlation = 0.0
+    stillest = out.get(labels[0], {})
+    busiest = out.get(labels[-1], {})
+    # A near-transparent encode has almost no VMAF variance, so r is noise and
+    # its sign is a coin flip; gating on r < 0 would fail half of the clean
+    # ceiling encodes. -0.2 is "clearly negative" at these frame counts.
+    # "Collapse" is a material drop, not a rounding difference: a clean encode
+    # can sit 0.1 below the stillest bin on noise alone, and failing on that
+    # would make the gate unusable. 0.5 is far inside the 3-5 point margin a
+    # healthy title shows in the other direction.
+    bin_drop = ("vmaf_mean" in stillest and "vmaf_mean" in busiest
+                and busiest["vmaf_mean"] < stillest["vmaf_mean"] - 0.5)
+    negative = correlation < -0.2
+    return {
+        "bins": out,
+        "correlation": round(correlation, 3),
+        "collapse": bool(bin_drop or negative),
+        "collapse_bin": bool(bin_drop),
+        "collapse_correlation": bool(negative),
+        "frames": len(pairs),
+    }
+
+
+def _gray_frames(path: str, width: int, height: int):
+    """Yield raw 8-bit luma frames at a fixed size."""
+    size = width * height
+    proc = subprocess.Popen(
+        [which("ffmpeg"), "-hide_banner", "-nostdin", "-v", "error", "-i", path,
+         "-vf", "format=gray", "-f", "rawvideo", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=size)
+    try:
+        while True:
+            buf = proc.stdout.read(size)
+            if len(buf) < size:
+                break
+            yield buf
+    finally:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        proc.wait()
+
+
+def flicker_stats(ref_path: str, out_path: str, width: int, height: int,
+                  sample: int | None = None, block: int = 4,
+                  variance_limit: float = 4.0) -> dict | None:
+    """Flat-area temporal flicker: the encode's frame-to-frame change minus the
+    reference's, measured only where the reference is spatially flat.
+
+    Both sides are decoded at the output's geometry and sampled on a fixed grid,
+    so this is one full-rate decode per side — the VMAF log is subsampled and
+    cannot answer a question about consecutive frames. Coverage is reported
+    with the score: on grainy sources almost nothing is flat, and a p99 over a
+    handful of pixels says nothing.
+    """
+    if sample is None:
+        # Keep the sample count roughly constant: the pass is pure Python, so a
+        # fixed pixel step would make a 4K audit hours long.
+        sample = max(8, math.ceil(math.sqrt(width * height / 40000.0)))
+    if width < sample * block or height < sample * block:
+        return None
+    rows = list(range(0, height, sample))
+    diffs: list[float] = []
+    coverage: list[float] = []
+    prev_ref = prev_out = None
+    nb_y = nb_x = 0
+    ref_stream = _gray_frames(ref_path, width, height)
+    out_stream = _gray_frames(out_path, width, height)
+    try:
+        for buf_ref, buf_out in zip(ref_stream, out_stream):
+            r = [buf_ref[y * width:(y + 1) * width:sample] for y in rows]
+            o = [buf_out[y * width:(y + 1) * width:sample] for y in rows]
+            if not nb_y:
+                nb_y, nb_x = len(rows) // block, len(r[0]) // block
+                if not nb_y or not nb_x:
+                    return None
+            flat = []
+            for by in range(nb_y):
+                for bx in range(nb_x):
+                    values = [r[by * block + i][bx * block + j]
+                              for i in range(block) for j in range(block)]
+                    mean = sum(values) / len(values)
+                    variance = sum((v - mean) ** 2 for v in values) / len(values)
+                    if variance < variance_limit:
+                        flat.append((by, bx))
+            if nb_y * nb_x:
+                coverage.append(len(flat) / (nb_y * nb_x))
+            if prev_ref is not None and flat:
+                sum_out = sum_ref = count = 0
+                for by, bx in flat:
+                    for i in range(block):
+                        o_row, p_row = o[by * block + i], prev_out[by * block + i]
+                        r_row, q_row = r[by * block + i], prev_ref[by * block + i]
+                        for j in range(block):
+                            x = bx * block + j
+                            sum_out += abs(o_row[x] - p_row[x])
+                            sum_ref += abs(r_row[x] - q_row[x])
+                            count += 1
+                if count:
+                    diffs.append((sum_out - sum_ref) / count)
+            prev_ref, prev_out = r, o
+    finally:
+        ref_stream.close()
+        out_stream.close()
+    if not diffs:
+        return {"frames": 0, "note": "no flat regions found"}
+    return {
+        "frames": len(diffs) + 1,
+        "mean": round(statistics.fmean(diffs), 3),
+        "p99": round(percentile(diffs, 99), 3),
+        "frames_over_1lvl": sum(1 for d in diffs if d > 1.0),
+        "coverage": round(statistics.fmean(coverage), 4),
+        "sample_step": sample,
+        "block": block,
+        "variance_limit": variance_limit,
+    }
+
+
+def video_size(path: str) -> tuple[int, int] | None:
+    proc = run([which("ffprobe"), "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "csv=p=0", path])
+    try:
+        width, height = proc.stdout.strip().split(",")[:2]
+        return int(width), int(height)
+    except ValueError:
+        return None
+
+
+def motion_report(log_path: str | None, ref_path: str, out_path: str,
+                  out_profile: dict) -> dict:
+    """Assemble the recorded (never gated) motion and flicker block."""
+    report: dict = {"note": "recorded, not gated"}
+    if log_path and os.path.isfile(log_path):
+        try:
+            data = json.loads(Path(log_path).read_text())
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        frames = [f.get("metrics", {}) for f in data.get("frames", [])]
+        if frames:
+            report.update(motion_bins(frames))
+    video = out_profile.get("video") or {}
+    if ref_path and os.path.isfile(ref_path) and video.get("width"):
+        # The pass decodes both sides at one geometry; a reference at a
+        # different size would silently compare the wrong pixels.
+        size = video_size(ref_path)
+        if size and size != (int(video["width"]), int(video["height"])):
+            report["flicker"] = {"note": f"reference is {size[0]}x{size[1]}, "
+                                         f"output is {video['width']}x{video['height']}; skipped"}
+        else:
+            flicker = flicker_stats(ref_path, out_path,
+                                    int(video["width"]), int(video["height"]))
+            if flicker:
+                report["flicker"] = flicker
+    return report
 
 
 def run_xpsnr(out_path: str, src_path: str, ref_filters: str) -> dict | None:
@@ -1074,10 +1290,26 @@ def cmd_audit(args: argparse.Namespace) -> int:
     # --- quality ------------------------------------------------------------
     vmaf = None
     vmaf_attempted = not args.no_vmaf
+    vmaf_log = os.path.abspath(args.vmaf_log) if args.vmaf_log else None
+    quality_ref = None
+    if (vmaf_attempted or args.motion) and ref_filters:
+        quality_ref = materialise_reference(args.src, ref_filters)
+    temp_log = None
+    if args.motion and not vmaf_log and vmaf_attempted:
+        fd, temp_log = tempfile.mkstemp(suffix=".vmaf.json")
+        os.close(fd)
+    log_target = vmaf_log or temp_log
+    if vmaf_log:
+        Path(vmaf_log).parent.mkdir(parents=True, exist_ok=True)
     if vmaf_attempted:
-        vmaf = run_vmaf(ref_filters, args.out, args.src, args.subsample)
+        vmaf = run_vmaf(ref_filters, args.out, args.src, args.subsample,
+                        ref_path=quality_ref, log_path=log_target,
+                        keep_log=log_target is not None)
     if vmaf:
-        metrics["vmaf"] = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in vmaf.items()}
+        metrics["vmaf"] = {k: (round(v, 3) if isinstance(v, float) else v)
+                           for k, v in vmaf.items() if k != "log_path"}
+        if vmaf_log:
+            metrics["vmaf_log"] = vmaf_log
         if args.vmaf_min is not None and vmaf["mean"] < args.vmaf_min:
             reasons.append(f"VMAF mean {vmaf['mean']:.2f} < {args.vmaf_min}")
         # p1 is a tripwire, not a pass line. A p1 between the tripwire and the
@@ -1109,6 +1341,54 @@ def cmd_audit(args: argparse.Namespace) -> int:
             reasons.append("no quality metric was requested or available")
         else:
             reasons.append("no quality metric could be computed (VMAF and XPSNR both failed)")
+
+    if args.motion:
+        motion = motion_report(log_target, quality_ref or args.src,
+                               args.out, out_profile)
+        metrics["motion"] = motion
+        # Acceptance is numeric here: a collapse (busiest mean below stillest,
+        # or a negative correlation) and a sustained flat-area flicker (p99
+        # above one luma level) fail. Isolated flicker frames do not move p99,
+        # which is what keeps them a recorded note rather than a failure. A
+        # p99 over almost no flat area says nothing, so it is marked unjudged
+        # rather than passed.
+        bins = motion.get("bins") or {}
+        if motion.get("collapse_bin"):
+            reasons.append(
+                "motion collapse: busiest bin mean VMAF "
+                f"{bins.get('busiest', {}).get('vmaf_mean')} is more than 0.5 "
+                f"below stillest {bins.get('stillest', {}).get('vmaf_mean')}")
+        if motion.get("collapse_correlation"):
+            reasons.append(
+                "motion collapse: VMAF falls as motion rises "
+                f"(correlation {motion.get('correlation')} < -0.2)")
+        if not bins:
+            motion["bins_unjudged"] = (
+                "no per-frame VMAF log (VMAF was skipped or failed)")
+        flicker = motion.get("flicker") or {}
+        if "flicker" not in motion:
+            motion["flicker_unjudged"] = (
+                "flicker pass did not run (no usable reference or degenerate geometry)")
+        elif flicker and not flicker.get("frames"):
+            motion["flicker_unjudged"] = flicker.get("note") or "no frames measured"
+        elif flicker:
+            if flicker.get("coverage", 0.0) < 0.02:
+                motion["flicker_unjudged"] = (
+                    f"flat-area coverage {flicker.get('coverage')} too low to judge")
+            elif flicker.get("p99", 0.0) > 1.0:
+                reasons.append(
+                    f"flat-area flicker p99 {flicker['p99']:.2f} > 1 luma level "
+                    f"at {flicker.get('coverage')} coverage")
+    if quality_ref:
+        try:
+            os.unlink(quality_ref)
+        except OSError:
+            pass
+    if temp_log:
+        try:
+            os.unlink(temp_log)
+        except OSError:
+            pass
 
     passed = not reasons
     status = "pass" if passed else "fail"
@@ -1394,6 +1674,13 @@ def main(argv: list[str] | None = None) -> int:
                         "fully combed tile reads 1.00)")
     p.add_argument("--job", default=None,
                    help="job sidecar written by encode (default <out>.job.json)")
+    p.add_argument("--vmaf-log", default=None,
+                   help="keep libvmaf's per-frame JSON log at PATH and record it "
+                        "in the verdict (per-frame VMAF and integer_motion2)")
+    p.add_argument("--motion", action=argparse.BooleanOptionalAction, default=True,
+                   help="record motion-binned VMAF and flat-area flicker on every "
+                        "audit (default on; --no-motion skips it). Recorded, never "
+                        "gated. Costs one full-rate decode")
     p.add_argument("--json", default=None)
     p.set_defaults(func=cmd_audit)
 
