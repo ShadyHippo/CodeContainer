@@ -162,6 +162,9 @@ that fixes the diagnosis.
   and packet counts; no track loss; no residual interlace; no *new* freezes.
 - **Interlaced:** motion checked at 1:1 on the worst motion frames, not just a
   still.
+- **Motion:** no collapse of the busiest quartile against the stillest.
+- **Flicker:** p99 ≤ 1 luma level; isolated frames are a recorded note,
+  sustained shimmer or crawling bands fail.
 
 ## Encoders
 
@@ -214,6 +217,23 @@ resolution/SAR, audio and subtitle counts, duration, residual interlace and new
 freezes. The gate's configuration is part of the record: freeze 2.0 s, 15 s
 interlace tiles at 0.95 combed / 0.15 repeated fields, VMAF subsample 4.
 
+Motion and flicker are measured, not assumed. Beside the VMAF pair, record per
+title:
+
+- **Motion-binned VMAF:** per-frame VMAF in quartile bins by `integer_motion2`,
+  taken from the same log; per bin the mean, p1 and correlation. Never gate on
+  an absolute bin value; escalate only when the busiest bin's *mean* falls below
+  the stillest's, or the correlation is clearly negative — busy scenes have a
+  wider spread, so a p1 comparison alone false-fires on grain.
+- **Flat-area flicker:** the encode's frame-to-frame change minus the
+  reference's, flat regions only (local variance < 4), paired by frame index
+  like every other metric (same CFR, PTS = frame index; field-rate encode
+  against field-rate reference). Report p99, the count of frames above one luma
+  level, and the flat-area coverage — a low coverage makes the p99 vacuous.
+  Needs its own full-rate decode.
+
+Both are recorded, not gated, except as stated in Acceptance.
+
 `discforge` pairs VMAF/XPSNR by frame index and implements the p1 tripwire:
 `status=p1_exception` is a numeric pass that still requires worst frames and
 non-responsiveness evidence (the JSON carries `requires`). Adjudication and plan
@@ -232,6 +252,7 @@ When a detector fails, adjudicate before re-encoding:
 | new freeze | master PSNR and YAVG over the span | static/near-black master ⇒ content; moving at normal luma ⇒ real stall |
 | residual interlace / repeated fields | frame count for the treatment; compare output to the lossless reference over the same tiles; look for the 5-frame pulldown cycle | animation holds are identical drawings and read as repeated fields; no cycle ⇒ content, not telecine |
 | p1 below the tripwire | responsiveness check | unresponsive ⇒ near-black/static artefact; record, don't inflate |
+| worst frame is static, credits, or the last frame | frame position, YAVG over the span, and the same index from both sides at 1:1 | content artefact, or an EOF pairing bug — the frame comparison separates them |
 | duration mismatch | frames, last PTS, packets | identical ⇒ metadata, not a defect |
 | no metric | disabled or inapplicable? | absent-by-design is not a defect |
 
