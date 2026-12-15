@@ -55,8 +55,14 @@ the drive numbers may be different when it returns.
 Device access:
 
 - `open("/dev/srN", O_RDONLY)` **works**; `O_RDWR` is **EPERM** (device cgroup).
-- `/dev/sg*` does not exist; `mknod` + open is EPERM. Do not rely on SCSI
-  generic nodes.
+- After a container restart `/dev/srN` nodes can be missing while
+  `/sys/block/srN` still exists. Recreate them by major/minor:
+  `mknod /dev/srN b 11 N` (e.g. `sr0` = `11 0`, `sr2` = `11 2`).
+- `/dev/sg*` is not present by default; `mknod` + open is EPERM. Do not rely
+  on SCSI generic nodes directly — but see §3b for redirecting MakeMKV's
+  `/dev/sgN` opens to `/dev/srN`.
+- MakeMKV is installed at `/root/.local/bin/makemkvcon` with libraries in
+  `/root/.local/lib` (needs `LD_LIBRARY_PATH=/root/.local/lib`).
 - `SG_IO` / `CDROM_SEND_PACKET` through `/dev/srN` works for SCSI commands
   (libaacs used it for AACS auth). `dd`/`ddrescue` read through the same node.
 - No loop device and no mount: `losetup` and `mount` are EPERM. Read ISOs with
@@ -220,7 +226,8 @@ ddrescue -d -b 2048 --no-trim --no-scrape -r0 /dev/sr1 "$ISO" "$MAP"
 - `-b 2048` — sector size for DVD/Blu-ray.
 - `-d` — direct access (bypass cache where possible).
 - `--no-trim --no-scrape -r0` — copying + sweeping only: rescue every readable
-  block and map the failures; no per-sector trimming, scraping or retries yet.
+  block and map the failures; no dedicated trimming, scraping or retry phases
+  yet.
   Do **not** add `--no-sweep` here: sweeping is what reads the non-tried blocks
   the copying passes skipped after read errors (without it a rough disc ends
   with gigabytes still non-tried).
@@ -266,6 +273,102 @@ remaining area unrecoverable.
 Never mount or `7z` the disc first; never copy an incomplete file and call it
 done. ddrescue's map is how you merge passes — not by stitching separate
 outputs.
+
+## 3b. Before declaring gaps: try MakeMKV directly (CSS "fake bad sectors")
+
+**A CSS-protected DVD will make raw reads look like destroyed media.** Until
+the host authenticates CSS, the drive returns READ ERROR (`sense 5 / 0x6F 0x03`)
+on scrambled sectors, and `ddrescue`/`READ(10)` marks them `bad-sector`. The
+map can look impossibly regular — e.g. alternating 2 KB bad/good sectors over
+hundreds of MB, identical addresses at 1×/2×/4× and on two different drives.
+7z/ffmpeg on that image then shows zero-filled, corrupt video. That is **not**
+surface damage, rot or ARccOS.
+
+MakeMKV authenticates CSS and reads the disc cleanly. Try it before grinding
+the ddrescue ladder whenever errors look suspicious, and always before writing
+off any data as missing.
+
+### Why MakeMKV cannot see the drives here (and the shim that fixes it)
+
+MakeMKV uses libdriveio, which discovers optical drives through the SCSI
+generic nodes `/dev/sgN`, not `/dev/srN`, and opens them `O_RDWR|O_NONBLOCK`.
+In this container:
+
+- `open("/dev/srN", O_RDWR)` fails with **EPERM** (device cgroup allows only
+  read-only); `O_RDONLY` succeeds.
+- `/dev/sgN` nodes are absent from `/dev`; `mknod /dev/sgN c 21 N` succeeds but
+  `open()` on them fails with **EPERM**, so creating them does not help.
+- `strace -f -e trace=openat,ioctl,open makemkvcon -r info dev:/dev/sr2`
+  shows it probing `/dev/sg0` and `/dev/sg2` with `O_RDWR|O_NONBLOCK` (then
+  again with `O_RDONLY`). The open fails `ENOENT` when the node is missing, or
+  `EPERM` after you `mknod` it; either way MakeMKV ends with
+  `MSG:5042 The program can't find any usable optical drives` (and
+  `Unknown device - '/dev/sr2'` if you passed that source).
+- Also MakeMKV needs its private libs: without
+  `LD_LIBRARY_PATH=/root/.local/lib` it dies with
+  `error while loading shared libraries: libdriveio.so.0`.
+
+The fix is `/root/Projects/CodeContainer/skills/rescue-discs/makemkv_rdonly_shim.c`,
+an `LD_PRELOAD` shim that wraps `open`, `open64`, `openat`, `openat64` via
+`dlsym(RTLD_NEXT, …)`:
+
+1. It rewrites any path `/dev/sgN` (one-digit N) to `/dev/srN` **only if
+   `/dev/srN` exists** — on this box `sg0` pairs with `sr0` and `sg2` with
+   `sr2` (`cat /sys/block/srN/device/scsi_generic/*/dev` confirms; MakeMKV's
+   own numbering may differ from `srN`, so check; the same N matched here).
+2. It forces the open flags to `O_RDONLY` for `/dev/sr*` (strips `O_ACCMODE`).
+   SG_IO ioctls work on a read-only `/dev/srN` fd, including the CSS
+   authentication commands MakeMKV sends — so MakeMKV can then discover,
+   authenticate and read the disc even though it could never open it RW.
+
+You do **not** need dummy `/dev/sgN` nodes for the shim to work; it rewrites
+before the real `openat` syscall. Compile and use it:
+
+```sh
+gcc -shared -fPIC -o /tmp/makemkv_shim.so \
+  /root/Projects/CodeContainer/skills/rescue-discs/makemkv_rdonly_shim.c -ldl
+
+export LD_LIBRARY_PATH=/root/.local/lib
+export LD_PRELOAD=/tmp/makemkv_shim.so
+
+# verify enumeration + list every title (valid on MakeMKV v2.0.0)
+makemkvcon -r --minlength=0 info dev:/dev/sr2
+
+mkdir -p /mnt/rips/_discwork/$LABEL.makemkv
+makemkvcon -r --minlength=0 mkv dev:/dev/sr2 all \
+  /mnt/rips/_discwork/$LABEL.makemkv > /mnt/rips/_discwork/$LABEL.makemkv.log 2>&1
+```
+
+Note: `makemkvcon -r list` is **not a valid command** on MakeMKV v2.0.0 — it
+prints the startup `DRV:` enumeration and then `Invalid command: list`. Use
+`info dev:/dev/srN` instead; the `DRV:0,2,999,1,...` lines show both drives and
+their labels.
+
+Keep both `LD_LIBRARY_PATH` and `LD_PRELOAD` exported for **every** MakeMKV
+call (`info`, `mkv`, and the startup enumeration); without the shim MakeMKV
+sees zero usable drives. If `dev:/dev/srN` still gives "Unknown device", check
+the shim is actually loaded (`LD_PRELOAD` is set and the `.so` exists), run
+`strace -f -e trace=openat makemkvcon -r info dev:/dev/sr2 2>&1 | grep -E 'sg|sr'`,
+and confirm `/dev/srN` exists (recreate missing nodes with
+`mknod /dev/srN b 11 N`).
+
+- Use **`dev:/dev/srN`** (the physical disc), not `iso:` — a raw ISO imaged
+  without CSS auth already contains zeros/gaps and cannot be repaired.
+- `--minlength=0` is required for short extras; the default skips titles
+  shorter than 120 s.
+- MakeMKV preserves every audio/subtitle stream.
+- If ddrescue is holding the drive, `kill -INT` it first (it saves its map;
+  keep it as backup), then let MakeMKV use the drive.
+- Verify every output: `ffmpeg -v error -i file.mkv -f null -`. Harmless
+  null-muxer `non monotonically increasing dts` lines can appear on DVD rips;
+  treat actual `mpeg2video`/`ac3` decoder errors as failures.
+- Check the MakeMKV log for `MSG:2003`/`Scsi error` messages. If MakeMKV
+  genuinely reports read errors, then fall back to the ddrescue ladder.
+
+**Diagnostic tip:** `sg_io` READ(10) of a known bad LBA returning the same
+0x6F/0x03 sense on both drives while a neighboring LBA returns a valid MPEG
+pack header (`00 00 01 BA …`) means “ask a CSS-authenticated ripper” before
+“dead disc”.
 
 ## 4. Recover and decrypt
 
@@ -336,11 +439,19 @@ Report separately:
 ## 7. Fast checklist
 
 1. `blkid -p` + `/drive/<d>/disc` + look at the disc; clean radially.
-2. Map the drive by label; ignore old `sr` numbers.
-3. Fast sweep: `ddrescue -d -b 2048 --no-trim --no-scrape -r0` at 4× (or max).
-4. Retry failures at 4× → 2× → 1× with `-r1`; another drive if needed; reverse if supported.
-5. Flatline proof: 3 passes / 3 speeds / zero gain.
-6. `ddrescuelog -t`; record gaps.
-7. Extract/decrypt (DVD: 7z+ffmpeg; BD: aacsdec+ffmpeg).
-8. Verify tracks/duration/decode; write `GAPS.txt`.
-9. Fix permissions; hand off; remind to reindex Jellyfin.
+2. Map the drive by label; ignore old `sr` numbers. If `/dev/srN` node is
+   missing: `mknod /dev/srN b 11 N`.
+3. **Try MakeMKV on the raw device via the read-only shim first** (§3b) when
+   the disc is CSS or errors look regular/alternating/too clean: build
+   `makemkv_shim.so`, `LD_LIBRARY_PATH=/root/.local/lib`,
+   `LD_PRELOAD`, `makemkvcon -r --minlength=0 mkv dev:/dev/srN all <dir>`
+   (after `mkdir -p <dir>`).
+   Auth fixes CSS fake bad sectors; verify decode.
+4. Only if MakeMKV fails: fast sweep
+   `ddrescue -d -b 2048 --no-trim --no-scrape -r0` at 4× (or max).
+5. Retry failures at 4× → 2× → 1× with `-r1`; another drive if needed; reverse if supported.
+6. Flatline proof: 3 passes / 3 speeds / zero gain.
+7. `ddrescuelog -t`; record gaps.
+8. Extract/decrypt (DVD: 7z+ffmpeg; BD: aacsdec+ffmpeg).
+9. Verify tracks/duration/decode; write `GAPS.txt`.
+10. Fix permissions; hand off; remind to reindex Jellyfin.
