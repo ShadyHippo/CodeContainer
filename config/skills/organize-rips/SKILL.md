@@ -48,9 +48,9 @@ feature or extra — gets the same standard, though the class ladder still diffe
   holds two copies of the biggest title (worst-case bracket + references) and
   the destination filesystem holds the staged `.<name>.tmp.mkv`; refuse to
   start below that reserve.
-- Long jobs: tmux, `nice -n 10 ionice -c3`, unbuffered, kill by PID, a thread
-  update every 20 min. **The monitor is read-only** — it never encodes, accepts,
-  places, deletes or edits state.
+- Long jobs: detached with `setsid nohup`, `nice -n 10 ionice -c3`, unbuffered,
+  kill by PID, a thread update every 20 min. **The monitor is read-only** — it
+  never encodes, accepts, places, deletes or edits state.
 - Handoff: `chown -R 99:100`; `chmod -R a+rwX` (dirs 777, files 666).
 
 ## Find and identify
@@ -71,6 +71,12 @@ extra, ~2 h with chapters = play-all. `extras/` can hold the real episodes.
 - **Byte-identical content across discs** is one extra placed once at series
   level. Short parts whose durations sum to a longer title are that title split
   into chapters — place the play-all, record the parts.
+- **A film-named file may be a featurette, and a film folder may hold extras
+  only.** Confirm the class by runtime and content before naming or placing.
+- **Naming extras:** sample 9 frames — 2/5/8/12/18 s and 25/50/75/93 % — to
+  catch the title card (first ~20 s) and the closing copyright slate. If no
+  card, slate or other readable text names it, use a truthful generic name
+  (`Bonus Feature N`, `Film Excerpts`); never invent one.
 - Match by runtime, chapters, frame count, stream inventory. Names, folder names
   and title numbers are hints, corroborated last.
 
@@ -80,13 +86,22 @@ extra, ~2 h with chapters = play-all. `extras/` can hold the real episodes.
 |---|---|---|
 | declared fps ≠ frames/seconds | decode a sample | soft telecine, VFR, or a lying header |
 | ~24 frames/s in a 29.97 header, flat PTS | decoded count and PTS deltas | the header lies, not telecine; normalise to the measured cadence |
-| ~20% duplicate frames | `framemd5` / `classify` | hard telecine |
-| combing, no duplicates | `classify` | true interlaced video |
+| combing or film-rate content in a 29.97 source | 5-frame trough test (note below) | two of five positions low ⇒ hard pulldown; flat across positions ⇒ true interlaced |
 | 25p/25i | frame count | PAL, often 4% fast; never IVTC |
 | odd dimensions/SAR | `probe` | keep pixels and SAR; never upscale |
 | HDR/DV | `probe` | keep, or tone-map and say so |
 | noise vs grain | frames at 1:1 | decides denoise |
 | already efficient | remux vs encode | remux may win |
+
+**Pulldown vs interlaced.** Exact duplicate-frame hashing and `idet`'s
+repeated-field ratio both mislead: grain leaves no exact duplicates to count,
+and a still shot (an interview) inflates the repeated-field ratio. Use the
+5-frame trough test on per-frame motion over moving windows only: in each
+5-frame block take the smallest frame-to-frame difference and which of the five
+positions it lands on. Pulldown puts that minimum on the same two of the five
+positions in ≥0.75 of blocks, with mean (block minimum ÷ block mean) ≤ 0.75;
+flat across positions ⇒ true interlaced. Confirm borderline readings at 1:1 on
+the busiest motion frames.
 
 ## Treat
 
@@ -96,13 +111,28 @@ extra, ~2 h with chapters = play-all. `extras/` can hold the real episodes.
 | soft telecine | 23.976 CFR |
 | hard telecine | `fieldmatch` + `decimate` |
 | true interlaced video | bracket frame rate vs field rate (below) |
-| hybrid | `fieldmatch`, `yadif=interlaced`, `decimate` |
+| hybrid | `fieldmatch`, `yadif=interlaced`, `decimate`, then the gated tail deinterlace (below) |
 | PAL 25i film | weave/frame rate; 25p in 50i clothes, not field rate |
-| VFR | CFR at the dominant rate |
+| VFR | dominant rate via the `fps` filter; no dominant rate ⇒ timestamp passthrough (below) |
 | anamorphic | keep pixels + SAR |
 | noisy analogue | light denoise, then deband |
 | banding-prone | 10-bit + deband |
 | efficient source | remux if no encode wins |
+
+**Hybrid film + video tail.** `yadif=deint=interlaced` acts only on frames
+flagged interlaced, so an unflagged credit roll passes `fieldmatch` and
+`decimate` still combed. After `decimate`, append
+`yadif=mode=send_frame:parity=auto:deint=all:enable='gte(t,T)'` with T at the
+measured start of the interlaced tail (first combed frame or first failing
+audit tile), and audit the whole file including the tail tiles.
+
+**Cadence normalisation.** Change rate with an explicit fps filter
+(`--vf fps=24000/1001`), never an output-rate/CFR option (`-r … -fps_mode cfr`):
+on 23.976 content in 3:2-stamped 29.97 timestamps the output-rate path drops or
+repeats frames and slips 1–2 frames by mid-film while VMAF still reads high.
+Read the dry-run chain for an output `-r` and replace it with the fps filter. If
+no rate dominates (a VFR trailer or compilation), forcing `fps` drops frames and
+fails the frame-count gate: pass timestamps through and keep every source frame.
 
 **Interlaced bracket.** Encode both `bwdif=mode=send_frame` (29.97/25) and
 `bwdif=mode=send_field` (59.94/50) at matched quality. Take the smaller only if
@@ -151,7 +181,10 @@ that fixes the diagnosis.
   structure, clean worst frames at 1:1, *and* measured non-responsiveness to a
   quality step. Analogue-grain DVD may accept p1 ≥89 under the same evidence.
   Below 85, inspect before deciding. No exception without both the frames and
-  the responsiveness evidence.
+  the responsiveness evidence. When the title's near-lossless control itself
+  scores below 96 mean on a validated pipeline, the floor is above the content's
+  ceiling: accept at the control's ceiling and record a `ceiling-exception`
+  naming the control's score; never inflate the encode to chase 96.
 - **DVD:** no banding on a zoomed gradient; no new blocking/ringing; interlace
   resolved. butteraugli 1.7–2.0 is normal — it penalises removing the source's
   noise.
@@ -199,8 +232,13 @@ runner or gate.
   Each supervision tick, use an idle resource or log why not.
 - **Watchdog every encode:** no output growth (or ≤1 MiB total) for 5 minutes →
   kill by PID, mark a tooling failure, continue the batch.
-- **Never edit a running script.** Stop by PID, edit, relaunch; resume state
-  makes that cheap.
+- **Never edit a running script or its state.** Stop by PID, edit, relaunch;
+  resume state makes that cheap. One writer: a live runner holds state in memory
+  and overwrites edits to `state.json`.
+- **Requeues go to the front.** A second-rung encode or a re-audit runs ahead of
+  queued features, never appended behind hour-long encodes.
+- **Detach encodes.** Launch under `setsid nohup … &` and confirm it is alive
+  past start; a tmux-wrapped encode can be reaped.
 - **Audit caches bind to the artefact:** an audit is valid only when it is
   newer than the job sidecar and the placed file's size matches the audit's
   `size_out`. A retry re-encodes and must re-audit.
@@ -211,7 +249,10 @@ runner or gate.
 Report three tiers separately: **measured** (method and control named),
 **inspected** (frames at 1:1), **not verifiable here**. "Verified" means the
 first two. A metric that is absent or crashed is a tooling failure; one that is
-inapplicable by design is not. Frame-paired metrics must normalise both sides to
+inapplicable by design is not. A null `vmaf` that falls back to XPSNR is a
+tooling failure, not a pass — XPSNR does not substitute for the VMAF gate;
+re-audit until a VMAF number is recorded against the placed file (same sidecar
+and `size_out`). Frame-paired metrics must normalise both sides to
 the same CFR and force PTS = frame index; score a field-rate encode against a
 field-rate reference, never across modes.
 
@@ -233,7 +274,10 @@ title:
   like every other metric (same CFR, PTS = frame index; field-rate encode
   against field-rate reference). Report p99, the count of frames above one luma
   level, and the flat-area coverage — a low coverage makes the p99 vacuous.
-  Needs its own full-rate decode.
+  Needs its own full-rate decode. A p99 far above 1, with a large share of
+  frames over the level while VMAF reads fine, is frame slip, not shimmer:
+  compare out(t) with src(t±k/fps), fix the cadence normalisation (see Treat),
+  re-encode.
 
 Both are recorded, not gated, except as stated in Acceptance.
 
@@ -260,10 +304,11 @@ When a detector fails, adjudicate before re-encoding:
 | no metric | disabled or inapplicable? | absent-by-design is not a defect |
 
 Exceptions are records, not verbal notes. A `p1-exception` names the worst
-frames inspected and the responsiveness evidence. A `user-exception` holds the
-user's quote and timestamp, is append-only, and is final; a later session that
-cannot find the approval must ask, never overwrite or fabricate one. The monitor
-never writes either.
+frames inspected and the responsiveness evidence. A `ceiling-exception` names
+the near-lossless control's score and the best mean achieved. A `user-exception`
+holds the user's quote and timestamp, is append-only, and is final; a later
+session that cannot find the approval must ask, never overwrite or fabricate one.
+The monitor never writes any of them.
 
 ## Place
 
