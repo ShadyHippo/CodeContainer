@@ -364,6 +364,36 @@ and confirm `/dev/srN` exists (recreate missing nodes with
   treat actual `mpeg2video`/`ac3` decoder errors as failures.
 - Check the MakeMKV log for `MSG:2003`/`Scsi error` messages. If MakeMKV
   genuinely reports read errors, then fall back to the ddrescue ladder.
+- **Never rip the "Play All" duplicate.** `makemkvcon mkv ... all` also rips
+  compilation "Play All" titles (often 1.5–6+ GB, duplicating every episode;
+  common on TV discs). MakeMKV auto-skips exact duplicate titles
+  (`MSG:3027 ... is equal to title #... and was skipped`) but **not**
+  Play All/compilations.
+  - Run `info dev:/dev/srN` first; map each title id (`TINFO:<id>` index,
+    0-based) to its duration `,9,0`, size `,10,0`, and output name `,27,0`.
+    The Play All title is the longest one whose duration/size equals the sum
+    of the episodes (usually the first `B1_t00`).
+  - `mkv` accepts `all` or **one title id at a time**; a comma-separated list
+    prints usage on MakeMKV v2.0.0. To rip only episodes + extras, script one
+    invocation per chosen id:
+    ```sh
+    OUT=/mnt/rips/_discwork/$LABEL.makemkv
+    LOG=/mnt/rips/_discwork/$LABEL.titles.log
+    mkdir -p "$OUT"; : > "$LOG"
+    for id in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19; do
+      nice -n 10 ionice -c3 makemkvcon -r --minlength=0 mkv \
+        dev:/dev/sr2 "$id" "$OUT" >> "$LOG" 2>&1
+      rc=$?
+      echo "title id $id rc=$rc" >> "$LOG"
+      [ "$rc" -ne 0 ] && break
+    done
+    ```
+    Pick the id list from `info`, excluding the Play All title. Each
+    invocation re-scans the disc, so allow startup overhead per title.
+  - Run MakeMKV for **one disc at a time**. Two instances scanning both drives
+    concurrently can race CSS authentication and log a spurious
+    `MSG:2003 ... READ OF SCRAMBLED SECTOR WITHOUT AUTHENTICATION` against
+    the *other* drive.
 
 **Diagnostic tip:** `sg_io` READ(10) of a known bad LBA returning the same
 0x6F/0x03 sense on both drives while a neighboring LBA returns a valid MPEG
