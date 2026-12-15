@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+# desktop - throwaway virtual desktop: Xvfb + openbox + x11vnc, viewed in a
+# Preview tab through noVNC, driven with a pointer and screenshots.
+#
+#   desktop start  [--name NAME] [--size 1600x1000]
+#   desktop run    [--name NAME] CMD [ARGS...]
+#   desktop status [--name NAME]
+#   desktop stop   [--name NAME]
+#   desktop stop   --all
+#
+# start brings up a private X display, a window manager and a websockify/noVNC
+# bridge on a reachable port, then prints the URL and DISPLAY. run launches an
+# app on that display. stop tears the whole session down (apps included, when
+# their X connection closes). State lives under /tmp and is wiped on reboot.
+set -euo pipefail
+
+STATE_ROOT="${DESKTOP_STATE_DIR:-/tmp/codecontainer-desktop}"
+DEFAULT_NAME=default
+DEFAULT_SIZE="${DESKTOP_SIZE:-1600x1000}"
+NOVNC_WEB="${NOVNC_WEB:-/usr/share/novnc}"
+
+die() {
+  printf 'desktop: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+desktop - throwaway virtual desktop (Xvfb + openbox + x11vnc + noVNC)
+
+  desktop start  [--name NAME] [--size WxH]   start a session, print its URL
+  desktop run    [--name NAME] CMD [ARGS...]  run a command on the session display
+  desktop status [--name NAME]                show a session
+  desktop stop   [--name NAME]                stop a session (default: default)
+  desktop stop   --all                        stop every session
+
+Sessions live under /tmp/codecontainer-desktop. Open the printed URL in a
+Preview tab and drive the pointer there; stop the session when finished.
+EOF
+}
+
+valid_name() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9_-]+$ ]]
+}
+
+detect_host() {
+  local host="${PREVIEW_HOST:-}"
+  if [ -z "$host" ]; then
+    host="$(ip -4 route get 1.1.1.1 2>/dev/null |
+      awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}')"
+    [ -n "$host" ] || host="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  fi
+  [ -n "$host" ] || return 1
+  printf '%s' "$host"
+}
+
+# True when pid is alive and its command line contains needle. Guards against
+# killing an unrelated process if a stale session's pid was reused.
+pid_belongs() { # pid needle
+  local pid="$1" needle="$2" cmdline
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  [ -r "/proc/$pid/cmdline" ] || return 1
+  cmdline="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
+  case "$cmdline" in
+    *"$needle"*) return 0 ;;
+  esac
+  return 1
+}
+
+# Serialise start/stop per session name; flock releases on process exit, so a
+# killed launcher never leaves a stale lock behind.
+acquire_lock() { # name
+  local name="$1"
+  mkdir -p "$STATE_ROOT"
+  chmod 0700 "$STATE_ROOT"
+  exec 9>"$STATE_ROOT/.$name.lock"
+  flock -n 9 || die "session '$name' is busy (another desktop start/stop is in progress)"
+}
+
+# Startup cleanup: runs on any error or signal between spawning the first
+# process and finishing the state file, so a failed start leaves nothing behind.
+STARTED_PIDS=()
+START_DIR=''
+START_DONE=0
+cleanup_start() {
+  local rc=$? pid alive
+  trap - EXIT INT TERM HUP
+  if [ "$START_DONE" -eq 0 ]; then
+    for pid in "${STARTED_PIDS[@]}"; do
+      kill "$pid" 2>/dev/null || true
+    done
+    for _ in $(seq 1 30); do
+      alive=0
+      for pid in "${STARTED_PIDS[@]}"; do
+        kill -0 "$pid" 2>/dev/null && alive=1
+      done
+      [ "$alive" -eq 0 ] && break
+      sleep 0.1
+    done
+    for pid in "${STARTED_PIDS[@]}"; do
+      kill -9 "$pid" 2>/dev/null || true
+    done
+    if [ -n "$START_DIR" ]; then
+      rm -rf -- "$START_DIR"
+    fi
+  fi
+  exit "$rc"
+}
+
+# Print a free port. When PORT_BASE/PORT_END are set, the web port must fall in
+# that published range; otherwise the kernel hands out any free port.
+pick_port() { # bind_addr [range]
+  python3 - "$1" "${2:-}" "${PORT_BASE:-}" "${PORT_END:-}" <<'PY'
+import random
+import socket
+import sys
+
+addr, want_range, base, end = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+
+def free(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind((addr, port))
+        return s.getsockname()[1]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+if want_range and base.isdigit() and end.isdigit():
+    ports = list(range(int(base), int(end) + 1))
+    random.shuffle(ports)
+    for port in ports:
+        if port in (3773, 4096):
+            continue
+        if free(port):
+            print(port)
+            sys.exit(0)
+    sys.exit(1)
+
+port = free(0)
+if port:
+    print(port)
+    sys.exit(0)
+sys.exit(1)
+PY
+}
+
+wait_port() { # host port pid
+  local host="$1" port="$2" pid="$3" tries=100
+  while [ "$tries" -gt 0 ]; do
+    if (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null; then
+      return 0
+    fi
+    kill -0 "$pid" 2>/dev/null || return 1
+    tries=$((tries - 1))
+    sleep 0.1
+  done
+  return 1
+}
+
+# Read key=value state into the associative array STATE.
+declare -A STATE=()
+load_state() { # dir
+  local file="$1/state" line key val
+  STATE=()
+  [ -f "$file" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    STATE["$key"]="$val"
+  done <"$file"
+  [ -n "${STATE[XVFB_PID]:-}" ] && [[ "${STATE[XVFB_PID]}" =~ ^[0-9]+$ ]]
+}
+
+session_alive() {
+  pid_belongs "${STATE[XVFB_PID]:-}" Xvfb &&
+    pid_belongs "${STATE[X11VNC_PID]:-}" x11vnc &&
+    pid_belongs "${STATE[WEBSOCKIFY_PID]:-}" websockify
+}
+
+stop_dir() { # name dir
+  local name="$1" dir="$2" pid key spec want alive
+  local pids=()
+  if load_state "$dir"; then
+    for spec in WEBSOCKIFY_PID:websockify X11VNC_PID:x11vnc OPENBOX_PID:openbox XVFB_PID:Xvfb; do
+      key="${spec%%:*}"
+      want="${spec#*:}"
+      pid="${STATE[$key]:-}"
+      pid_belongs "$pid" "$want" || continue
+      kill "$pid" 2>/dev/null || true
+      pids+=("$pid")
+    done
+    for _ in $(seq 1 30); do
+      alive=0
+      for pid in "${pids[@]}"; do
+        kill -0 "$pid" 2>/dev/null && alive=1
+      done
+      [ "$alive" -eq 0 ] && break
+      sleep 0.1
+    done
+    for pid in "${pids[@]}"; do
+      kill -9 "$pid" 2>/dev/null || true
+    done
+  fi
+  rm -rf -- "$dir"
+  printf "desktop: stopped session '%s'\n" "$name"
+}
+
+cmd_start() {
+  local name="$DEFAULT_NAME" size="$DEFAULT_SIZE"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --name)
+        [ "$#" -ge 2 ] || die "--name needs a value"
+        name="$2"
+        shift 2
+        ;;
+      --name=*)
+        name="${1#*=}"
+        shift
+        ;;
+      --size)
+        [ "$#" -ge 2 ] || die "--size needs a value"
+        size="$2"
+        shift 2
+        ;;
+      --size=*)
+        size="${1#*=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *) die "start: unknown argument '$1'" ;;
+    esac
+  done
+  valid_name "$name" || die "invalid session name '$name' (letters, digits, _ and - only)"
+  [[ "$size" =~ ^[0-9]{2,5}x[0-9]{2,5}$ ]] || die "invalid size '$size' (expected WxH, e.g. 1600x1000)"
+
+  acquire_lock "$name"
+  local dir="$STATE_ROOT/$name"
+  if [ -f "$dir/state" ]; then
+    if load_state "$dir" && session_alive; then
+      die "session '$name' is already running (URL: ${STATE[URL]})"
+    fi
+    stop_dir "$name" "$dir" >/dev/null
+  elif [ -d "$dir" ] || [ -L "$dir" ]; then
+    rm -rf -- "$dir"
+  fi
+
+  local host webport vncport num pw url
+  host="$(detect_host)" || die "cannot determine a reachable host address; set PREVIEW_HOST"
+  webport="$(pick_port 0.0.0.0 range)" || die "no free port (check PORT_BASE/PORT_END)"
+  vncport="$(pick_port 127.0.0.1)" || die "no free local port for x11vnc"
+
+  mkdir -p "$dir"
+  chmod 0700 "$dir"
+  STARTED_PIDS=()
+  START_DIR="$dir"
+  START_DONE=0
+  trap cleanup_start EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+
+  local xvfb_pid='' openbox_pid='' vnc_pid='' web_pid=''
+  Xvfb -displayfd 3 -screen 0 "${size}x24" -nolisten tcp -ac \
+    >"$dir/xvfb.log" 2>&1 3>"$dir/display" 9>&- &
+  xvfb_pid=$!
+  STARTED_PIDS+=("$xvfb_pid")
+
+  local tries=100
+  while [ "$tries" -gt 0 ]; do
+    num="$(tr -d '[:space:]' <"$dir/display" 2>/dev/null || true)"
+    if [ -n "$num" ]; then
+      break
+    fi
+    kill -0 "$xvfb_pid" 2>/dev/null || die "Xvfb exited during startup: $(tail -n 3 "$dir/xvfb.log" | tr '\n' ' ')"
+    tries=$((tries - 1))
+    sleep 0.1
+  done
+  [[ "$num" =~ ^[0-9]+$ ]] || die "Xvfb did not report a display number"
+  local display=":$num"
+
+  tries=50
+  while [ "$tries" -gt 0 ] && [ ! -S "/tmp/.X11-unix/X$num" ]; do
+    kill -0 "$xvfb_pid" 2>/dev/null || die "Xvfb exited during startup"
+    tries=$((tries - 1))
+    sleep 0.1
+  done
+  [ -S "/tmp/.X11-unix/X$num" ] || die "X display $display did not come up"
+
+  DISPLAY="$display" openbox >"$dir/openbox.log" 2>&1 9>&- &
+  openbox_pid=$!
+  STARTED_PIDS+=("$openbox_pid")
+
+  pw="$(python3 -c 'import secrets, string; print("".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8)))')"
+  printf '%s\n' "$pw" >"$dir/vnc.pass"
+  chmod 0600 "$dir/vnc.pass"
+  x11vnc -display "$display" -localhost -noipv6 -rfbport "$vncport" \
+    -passwdfile "$dir/vnc.pass" -forever -shared -quiet \
+    >"$dir/x11vnc.log" 2>&1 9>&- &
+  vnc_pid=$!
+  STARTED_PIDS+=("$vnc_pid")
+  wait_port 127.0.0.1 "$vncport" "$vnc_pid" ||
+    die "x11vnc did not listen on 127.0.0.1:$vncport: $(tail -n 3 "$dir/x11vnc.log" | tr '\n' ' ')"
+
+  [ -f "$NOVNC_WEB/vnc.html" ] || die "noVNC web root not found at $NOVNC_WEB"
+  websockify --web "$NOVNC_WEB" "0.0.0.0:$webport" "127.0.0.1:$vncport" \
+    >"$dir/websockify.log" 2>&1 9>&- &
+  web_pid=$!
+  STARTED_PIDS+=("$web_pid")
+  wait_port 127.0.0.1 "$webport" "$web_pid" ||
+    die "websockify did not listen on port $webport: $(tail -n 3 "$dir/websockify.log" | tr '\n' ' ')"
+
+  url="http://$host:$webport/vnc.html?autoconnect=true&resize=scale#password=$pw"
+
+  umask 077
+  cat >"$dir/state" <<EOF
+NAME=$name
+SIZE=$size
+DISPLAY=$display
+DISPLAY_NUM=$num
+HOST=$host
+WEB_PORT=$webport
+VNC_PORT=$vncport
+PASSWORD=$pw
+URL=$url
+XVFB_PID=$xvfb_pid
+OPENBOX_PID=$openbox_pid
+X11VNC_PID=$vnc_pid
+WEBSOCKIFY_PID=$web_pid
+EOF
+
+  START_DONE=1
+  trap - EXIT INT TERM HUP
+  printf "desktop: session '%s' ready\n" "$name"
+  printf '  DISPLAY=%s\n' "$display"
+  printf '  URL=%s\n' "$url"
+  printf '  size=%s\n' "$size"
+  printf '  run:   desktop run --name %s CMD [ARGS...]\n' "$name"
+  printf '  stop:  desktop stop --name %s\n' "$name"
+}
+
+cmd_run() {
+  local name="$DEFAULT_NAME"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --name)
+        [ "$#" -ge 2 ] || die "--name needs a value"
+        name="$2"
+        shift 2
+        ;;
+      --name=*)
+        name="${1#*=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*) die "run: unknown option '$1' (put the command after -- if it starts with -)" ;;
+      *) break ;;
+    esac
+  done
+  [ "$#" -ge 1 ] || die "run: missing command"
+  valid_name "$name" || die "invalid session name '$name'"
+  local dir="$STATE_ROOT/$name"
+  load_state "$dir" || die "no session '$name' (start one with: desktop start --name $name)"
+  session_alive || die "session '$name' is stale; clean it with: desktop stop --name $name"
+  exec env DISPLAY="${STATE[DISPLAY]}" "$@"
+}
+
+cmd_status() {
+  local name="$DEFAULT_NAME"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --name)
+        [ "$#" -ge 2 ] || die "--name needs a value"
+        name="$2"
+        shift 2
+        ;;
+      --name=*)
+        name="${1#*=}"
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *) die "status: unknown argument '$1'" ;;
+    esac
+  done
+  valid_name "$name" || die "invalid session name '$name'"
+  local dir="$STATE_ROOT/$name"
+  if ! load_state "$dir"; then
+    printf "desktop: no session '%s'\n" "$name"
+    exit 1
+  fi
+  if ! session_alive; then
+    printf "desktop: session '%s' is unhealthy (a required process is gone); run: desktop stop --name %s\n" \
+      "$name" "$name"
+    exit 1
+  fi
+  printf "desktop: session '%s' running\n" "$name"
+  printf '  DISPLAY=%s\n' "${STATE[DISPLAY]}"
+  printf '  URL=%s\n' "${STATE[URL]}"
+  printf '  size=%s\n' "${STATE[SIZE]}"
+}
+
+cmd_stop() {
+  local name="$DEFAULT_NAME" all=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --name)
+        [ "$#" -ge 2 ] || die "--name needs a value"
+        name="$2"
+        shift 2
+        ;;
+      --name=*)
+        name="${1#*=}"
+        shift
+        ;;
+      --all)
+        all=1
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *) die "stop: unknown argument '$1'" ;;
+    esac
+  done
+  if [ "$all" -eq 1 ]; then
+    local dir sname seen=0
+    for dir in "$STATE_ROOT"/*; do
+      [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+      sname="$(basename "$dir")"
+      valid_name "$sname" || continue
+      seen=1
+      exec 9>"$STATE_ROOT/.$sname.lock"
+      if ! flock -n 9; then
+        printf "desktop: session '%s' is busy (start/stop in progress); skipped\n" "$sname" >&2
+        continue
+      fi
+      stop_dir "$sname" "$dir"
+    done
+    if [ "$seen" -eq 0 ]; then
+      printf 'desktop: no sessions\n'
+    fi
+    return 0
+  fi
+  valid_name "$name" || die "invalid session name '$name'"
+  acquire_lock "$name"
+  local dir="$STATE_ROOT/$name"
+  if [ ! -d "$dir" ]; then
+    printf "desktop: no session '%s'\n" "$name"
+    return 0
+  fi
+  stop_dir "$name" "$dir"
+}
+
+case "${1:-}" in
+  start) shift; cmd_start "$@" ;;
+  run) shift; cmd_run "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  stop) shift; cmd_stop "$@" ;;
+  -h | --help | help) usage ;;
+  "") usage; exit 1 ;;
+  *) die "unknown command '$1' (try: desktop --help)" ;;
+esac

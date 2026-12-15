@@ -202,6 +202,11 @@ RUN set -eux; \
         libpango-1.0-0 libcairo2 libasound2t64 libatspi2.0-0 \
         libx11-xcb1 libxcb-dri3-0 libxtst6 libxss1 libgtk-3-0 \
         fonts-dejavu-core fonts-liberation fonts-noto-color-emoji fonts-noto-cjk \
+    # --- throwaway virtual desktop: Xvfb + openbox + x11vnc -> noVNC -----------
+    #     System-level plumbing only. GUI apps (Blender, CAD, slicers) are NOT
+    #     baked in - they install and update in ~/.local via install-3d.
+        xvfb openbox x11vnc websockify novnc xdotool xclip x11-utils \
+        mesa-utils libgl1-mesa-dri \
     # --- inbound SSH, for VS Code Remote-SSH and T3's SSH environments --------
     #     Key-only and opt-in; the entrypoint starts sshd only when a public key
     #     is supplied. Brings openssh-client along as a dependency. Outbound SSH
@@ -411,9 +416,13 @@ COPY bin/ship /usr/local/bin/ship
 COPY bin/council /usr/local/bin/council
 COPY bin/pr-wait /usr/local/bin/pr-wait
 COPY bin/discforge /usr/local/bin/discforge
+COPY bin/desktop /usr/local/bin/desktop
+COPY bin/install-3d /usr/local/bin/install-3d
 
 RUN set -eux; \
-    chmod 0755 /usr/local/bin/preview /usr/local/bin/agent-notes /usr/local/bin/tooling /usr/local/bin/pair /usr/local/bin/chromium /usr/local/bin/ship /usr/local/bin/council /usr/local/bin/pr-wait /usr/local/bin/discforge /usr/local/bin/ffmpeg-vmaf; \
+    chmod 0755 /usr/local/bin/preview /usr/local/bin/agent-notes /usr/local/bin/tooling /usr/local/bin/pair /usr/local/bin/chromium /usr/local/bin/ship /usr/local/bin/council /usr/local/bin/pr-wait /usr/local/bin/discforge /usr/local/bin/desktop /usr/local/bin/install-3d /usr/local/bin/ffmpeg-vmaf; \
+    desktop --help >/dev/null && \
+    install-3d --help >/dev/null && \
     python3 -c "import ast,sys; [ast.parse(open(p).read(), p) for p in sys.argv[1:]]" \
       /usr/local/bin/pr-wait /usr/local/bin/discforge; \
     ldconfig; \

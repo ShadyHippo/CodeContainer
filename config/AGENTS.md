@@ -1,8 +1,10 @@
 # You are inside CodeContainer
 
 A single Ubuntu 26.04 container on a home NAS (Unraid), reached over Tailscale.
-T3 Code drives OpenCode headlessly. There is no human-visible GUI or
-`localhost`: to show work, bind a port and hand the user a link.
+T3 Code drives OpenCode headlessly. There is no physical display or
+`localhost`: to show work, bind a port and hand the user a link. For GUI apps
+that need a pointer and live feedback, use the `desktop` skill (`desktop start`
+prints a noVNC URL for a Preview tab; `desktop stop` cleans up).
 
 ## Preserve every audio and subtitle track
 
@@ -97,6 +99,11 @@ non-project files too (`/root/.config`, `/tmp`, `/mise`).
        ss -Hltn 'sport = :5199'
 
    Don't take 3773 (T3 Code) or 4096 (the optional OpenCode API).
+
+   For desktop apps (Blender, CAD, slicers), `desktop` does this for you: it
+   starts a throwaway Xvfb/openbox/x11vnc session, serves it over noVNC on a
+   reachable port, and prints the URL. Apps live in `~/.local/opt` and update
+   with `install-3d <tool>` - never bake them into the image.
 
 2. Run `preview`. It prints a URL for every listener using `PREVIEW_HOST` and
    flags loopback binds that work here but 404 for the user. Ports are direct —

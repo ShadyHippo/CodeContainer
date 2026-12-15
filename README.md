@@ -273,7 +273,16 @@ or it vanishes on the next rebuild. The rules:
 | Python       | project venv or `/root/.local` | `uv venv && uv pip install ...` inside the project (preferred), or `pip install --user` |
 | Rust / Go / Java / .NET | `/mise` (bind mount) | `mise use rust@stable`, `mise use java@21`, etc. — pinned per project via `mise.toml` |
 | Other binaries (static builds, HandBrake, …) | `/root/.local/bin` or the project dir | download/extract there; it is already on `PATH` |
+| 3D/GUI apps (Blender, OrcaSlicer, OpenSCAD, FreeCAD) | `/root/.local/opt` | `install-3d <tool>` installs the latest into `~/.local/opt/<tool>-<version>/`, links ~/.local/bin/<tool>, and keeps the previous version. No image rebuild; AppImages are extracted, so no FUSE is needed |
 | apt packages (`apt-get install`) | **not durable** | lands in the container layer; fine for "right now", lost on rebuild. Add to the Dockerfile if you want it permanent |
+
+**GUI apps get a virtual desktop, not an image update.** `desktop start` brings
+up a throwaway X session (`Xvfb` + `openbox` + `x11vnc`) served through noVNC on
+a reachable port; open the printed URL in a Preview tab and drive the pointer
+there. `desktop run -- <app>` launches a program on that display, `desktop stop`
+tears the session down. The image only carries the X/VNC plumbing; the apps
+themselves stay in `~/.local/opt` and update with `install-3d`. The `desktop`
+skill holds the workflow.
 
 **Disc rips → Jellyfin is a supported path**, not something an agent has to
 improvise. `discforge` probes a title, classifies it with `idet` (progressive /
@@ -564,6 +573,7 @@ SYCL toolchain, so a SYCL engine can be built on the B580 in-image).
 | Build tools | make, CMake, Ninja, Meson, autotools, protobuf                        |
 | Databases   | PostgreSQL 18, MariaDB 11, Redis 8, SQLite (run as processes)         |
 | Docs/media  | Pandoc, Typst, TeX Live, ImageMagick, ffmpeg, Graphviz                |
+| Desktop/3D  | `desktop` virtual X session (Xvfb + openbox + x11vnc + noVNC in a Preview tab); `install-3d` installs/updates Blender, OrcaSlicer, OpenSCAD and FreeCAD into `~/.local/opt` (not baked in) |
 | GPU video   | ffmpeg with vaapi/qsv/nvenc + PSNR/SSIM/XPSNR; `ffmpeg-vmaf` (libvmaf 3 built in-image) for perceptual scoring; `mediainfo`, `mkvtoolnix`, `vainfo`. Pass `/dev/dri` for hardware transcode. |
 | GPU compute | Vulkan (`mesa-vulkan-drivers` + `vulkaninfo`) for llama.cpp and other GPU inference, and Intel's Level Zero / oneAPI stack (`libze1`, `libze-intel-gpu1`, `intel-opencl-icd`, `intel-ocloc`, DPC++ + oneMKL) so SYCL engines can be built and run. Source oneAPI with `. /opt/intel/oneapi/setvars.sh`; build for Battlemage with `-DSTRATA_SYCL_AOT=bmg-g21`. |
 | Disc rips   | `discforge` — probe, interlace classification, encode, and an audit gate (VMAF/fps/tracks/interlace) for turning ARM rips into a Jellyfin library. See the `organize-rips` skill. |
@@ -601,6 +611,8 @@ config/AGENTS.md           the "where you are" rules seeded into every agent
 config/gitconfig           system git defaults (identity, HTTPS cred helper)
 config/{bashrc,zshrc}      shell setup
 bin/preview                list live dev servers as reachable URLs
+bin/desktop                throwaway virtual desktop (Xvfb + openbox + x11vnc + noVNC)
+bin/install-3d             install/update Blender, OrcaSlicer, OpenSCAD, FreeCAD in ~/.local
 bin/agent-notes            print the agent rules
 bin/tooling                render the live toolchain into the agent rules
 scripts/preflight.sh       host checks before deploying

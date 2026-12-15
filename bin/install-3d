@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+# install-3d - install or update 3D/CAD/slicer apps in ~/.local (no image rebuild)
+#
+#   install-3d blender      latest Blender release from a download mirror
+#   install-3d orcaslicer   latest stable OrcaSlicer x86_64 AppImage
+#   install-3d openscad     latest published OpenSCAD x86_64 AppImage
+#   install-3d freecad      latest stable FreeCAD x86_64 AppImage
+#   install-3d list         show what is installed
+#
+# Each app lands in ~/.local/opt/<name>-<version>/ with a symlink in
+# ~/.local/bin; the previous version is kept. AppImages are extracted (no FUSE
+# needed) and run through a small wrapper. ~/.local is a bind mount, so updates
+# survive container rebuilds and never wait on a new image.
+set -euo pipefail
+umask 022
+
+PREFIX="${LOCAL_PREFIX:-$HOME/.local}"
+OPT="$PREFIX/opt"
+BIN="$PREFIX/bin"
+
+CURL=(curl -fsSL --retry 2 --retry-delay 2 --connect-timeout 20)
+# download.blender.org challenges plain curl with Cloudflare; these mirrors
+# serve the same release tree without one.
+BLENDER_MIRRORS=(
+  "https://ftp.nluug.nl/pub/graphics/blender/release"
+  "https://mirrors.ocf.berkeley.edu/blender/release"
+  "https://mirror.clarkson.edu/blender/release"
+)
+TMP=''
+
+cleanup() {
+  if [ -n "$TMP" ] && [ -d "$TMP" ]; then
+    rm -rf -- "$TMP"
+  fi
+  return 0
+}
+trap cleanup EXIT
+
+die() {
+  printf 'install-3d: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+install-3d - install or update 3D/CAD/slicer apps in ~/.local
+
+  install-3d blender      latest Blender release (mirror)
+  install-3d orcaslicer   latest stable OrcaSlicer x86_64 AppImage
+  install-3d openscad     latest published OpenSCAD x86_64 AppImage
+  install-3d freecad      latest stable FreeCAD x86_64 AppImage
+  install-3d list         show installed versions
+
+Apps go to ~/.local/opt/<name>-<version>/ (the previous version is kept) and
+~/.local/bin/<name>. No container rebuild is needed; ~/.local is a bind mount.
+EOF
+}
+
+ensure_ready() { # tool
+  [ "$(uname -m)" = "x86_64" ] || die "only x86_64 is supported (got $(uname -m))"
+  mkdir -p "$OPT" "$BIN"
+  # One install per tool at a time: two concurrent runs must not race on the
+  # same version directory or prune each other's result.
+  exec 8>"$OPT/.install-3d.$1.lock"
+  flock -n 8 || die "another install-3d $1 is already running"
+}
+
+verify_sha256() { # file expected_hex label
+  local file="$1" want="$2" label="$3" got
+  [ -n "$want" ] || die "$label release has no published sha256 checksum"
+  got="$(sha256sum "$file" | awk '{print $1}')"
+  [ "$got" = "$want" ] || die "$label checksum mismatch (expected $want, got $got)"
+}
+
+# Atomic symlink replacement: build the new link beside the old one, then rename.
+link_atomic() { # target link
+  local target="$1" link="$2" tmp
+  tmp="$(dirname "$link")/.$(basename "$link").tmp.$$"
+  ln -sfn "$target" "$tmp"
+  mv -Tf "$tmp" "$link"
+}
+
+# Basename of the currently installed directory for a tool, if any.
+current_dir_of() { # tool
+  local tool="$1" target=''
+  if [ -L "$OPT/$tool" ]; then
+    target="$(readlink -f "$OPT/$tool" 2>/dev/null || true)"
+    [ -n "$target" ] && basename "$target"
+  elif [ -L "$BIN/$tool" ]; then
+    target="$(readlink -f "$BIN/$tool" 2>/dev/null || true)"
+    [ -n "$target" ] && basename "$(dirname "$target")"
+  fi
+}
+
+# Remove older <tool>-* directories except the ones named.
+prune_versions() { # tool keep...
+  local tool="$1"
+  shift
+  local d base k found
+  for d in "$OPT/$tool"-*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"
+    base="$(basename "$d")"
+    found=0
+    for k in "$@"; do
+      [ -n "$k" ] && [ "$base" = "$k" ] && found=1
+    done
+    [ "$found" -eq 1 ] || rm -rf -- "$d"
+  done
+}
+
+repo_release_asset() { # repo asset_regex allow_prerelease(0|1) -> "name<TAB>url<TAB>digest"
+  local repo="$1" regex="$2" allow="$3" json
+  local -a auth=()
+  [ -n "${GH_TOKEN:-}" ] && auth=(-H "Authorization: Bearer ${GH_TOKEN}")
+  json="$("${CURL[@]}" -H 'Accept: application/vnd.github+json' "${auth[@]}" \
+    "https://api.github.com/repos/$repo/releases?per_page=30")" || return 1
+  printf '%s' "$json" | jq -r --arg re "$regex" --arg allow "$allow" '
+    [ .[]
+      | select(.draft != true)
+      | select(($allow == "1") or (.prerelease != true))
+      | . as $r
+      | .assets[]
+      | select(.name | test($re))
+      | {published: $r.published_at, name: .name, url: .browser_download_url,
+       digest: (.digest // "")}
+    ] | sort_by([.published, .name]) | reverse | .[0] // empty
+    | "\(.name)\t\(.url)\t\(.digest)"'
+}
+
+# --- Blender ----------------------------------------------------------------
+resolve_blender() { # sets BLENDER_VER, BLENDER_URL, BLENDER_SHA_URL
+  local mirror base idx series listing ver
+  for mirror in "${BLENDER_MIRRORS[@]}"; do
+    base="${mirror%/}"
+    idx="$("${CURL[@]}" --max-time 25 "$base/" 2>/dev/null)" || continue
+    series="$(printf '%s' "$idx" | grep -oE 'Blender[0-9]+\.[0-9]+/' |
+      tr -d '/' | sort -Vu | tail -n1)" || continue
+    [ -n "$series" ] || continue
+    listing="$("${CURL[@]}" --max-time 25 "$base/$series/" 2>/dev/null)" || continue
+    ver="$(printf '%s' "$listing" |
+      grep -oE 'blender-[0-9]+(\.[0-9]+)+-linux-x64\.tar\.xz' |
+      sed -E 's/^blender-//; s/-linux-x64\.tar\.xz$//' |
+      sort -Vu | tail -n1)" || continue
+    if [ -n "$ver" ]; then
+      BLENDER_VER="$ver"
+      BLENDER_URL="$base/$series/blender-$ver-linux-x64.tar.xz"
+      BLENDER_SHA_URL="$base/$series/blender-$ver.sha256"
+      return 0
+    fi
+  done
+  return 1
+}
+
+install_blender() {
+  resolve_blender || die "could not resolve the latest Blender release from the mirrors"
+  local ver="$BLENDER_VER" url="$BLENDER_URL"
+  case "$ver" in
+    *[!0-9A-Za-z._-]*) die "unexpected Blender version '$ver'" ;;
+  esac
+
+  local tool=blender dest="$OPT/blender-$ver"
+  local prev prev_bin=''
+  prev="$(current_dir_of blender || true)"
+
+  local created=0
+  if [ ! -x "$dest/blender" ]; then
+    TMP="$(mktemp -d "$OPT/.install3d.XXXXXX")"
+    local sumfile="$TMP/blender.sha256"
+    "${CURL[@]}" -o "$sumfile" "$BLENDER_SHA_URL" ||
+      die "could not fetch checksums: $BLENDER_SHA_URL"
+    local want
+    want="$(awk -v f="blender-$ver-linux-x64.tar.xz" '$2 == f { print $1; exit }' "$sumfile")"
+    printf 'downloading Blender %s ...\n' "$ver"
+    "${CURL[@]}" -o "$TMP/blender.tar.xz" "$url" ||
+      die "download failed: $url"
+    verify_sha256 "$TMP/blender.tar.xz" "$want" "Blender $ver"
+    rm -f "$sumfile"
+    tar -xJf "$TMP/blender.tar.xz" -C "$TMP" || die "could not extract $url"
+    rm -f "$TMP/blender.tar.xz"
+    local top
+    top="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+    [ -n "$top" ] || die "archive did not contain a Blender directory"
+    mv -T "$top" "$dest"
+    created=1
+  fi
+
+  if [ -L "$BIN/blender" ]; then
+    prev_bin="$(readlink "$BIN/blender" || true)"
+  fi
+  link_atomic "$tool-$ver" "$OPT/$tool"
+  link_atomic "$OPT/$tool/blender" "$BIN/blender"
+
+  local check=''
+  check="$("$BIN/blender" --version 2>/dev/null || true)"
+  case "$check" in
+    *"Blender $ver"*) ;;
+    *)
+      if [ -n "$prev_bin" ]; then
+        link_atomic "$prev_bin" "$BIN/blender"
+      else
+        rm -f "$BIN/blender"
+      fi
+      if [ -n "$prev" ]; then
+        link_atomic "$prev" "$OPT/$tool"
+      else
+        rm -f "$OPT/$tool"
+      fi
+      if [ "$created" -eq 1 ]; then
+        rm -rf -- "$dest"
+      fi
+      die "Blender $ver failed its version check; previous install restored"
+      ;;
+  esac
+
+  if [ "$prev" != "$(basename "$dest")" ]; then
+    prune_versions "$tool" "$(basename "$dest")" "$prev"
+  fi
+  printf 'installed blender %s -> %s\n' "$ver" "$dest"
+  if [ -n "$prev" ] && [ "$prev" != "$(basename "$dest")" ]; then
+    printf '  previous kept: %s\n' "$prev"
+  fi
+}
+
+# --- AppImage tools (OrcaSlicer, OpenSCAD, FreeCAD) --------------------------
+install_appimage() { # tool version url sha256
+  local tool="$1" ver="$2" url="$3" sha="$4" dest="$OPT/$1-$2"
+  case "$ver" in
+    '' | *[!0-9A-Za-z._-]*) die "unexpected $tool version '$ver'" ;;
+  esac
+
+  local prev
+  prev="$(current_dir_of "$tool" || true)"
+
+  if [ ! -x "$dest/AppRun" ]; then
+    TMP="$(mktemp -d "$OPT/.install3d.XXXXXX")"
+    local image="$TMP/$tool.AppImage"
+    printf 'downloading %s %s ...\n' "$tool" "$ver"
+    "${CURL[@]}" -o "$image" "$url" || die "download failed: $url"
+    verify_sha256 "$image" "$sha" "$tool $ver"
+    chmod 0755 "$image"
+    mkdir -p "$TMP/extract"
+    (cd "$TMP/extract" && "$image" --appimage-extract >/dev/null) ||
+      die "could not extract the $tool AppImage"
+    [ -x "$TMP/extract/squashfs-root/AppRun" ] ||
+      die "$tool AppImage has no executable AppRun"
+    rm -f "$image"
+    mv -T "$TMP/extract/squashfs-root" "$dest"
+  fi
+
+  # Stable wrapper: always execs the current version through the opt symlink.
+  local wrapper="$BIN/$tool" tmpw
+  tmpw="$(dirname "$wrapper")/.$(basename "$wrapper").tmp.$$"
+  cat >"$tmpw" <<EOF
+#!/bin/sh
+# Generated by install-3d; runs the current $tool install.
+exec "$OPT/$tool/AppRun" "\$@"
+EOF
+  chmod 0755 "$tmpw"
+  mv -Tf "$tmpw" "$wrapper"
+  link_atomic "$tool-$ver" "$OPT/$tool"
+
+  if [ "$prev" != "$(basename "$dest")" ]; then
+    prune_versions "$tool" "$(basename "$dest")" "$prev"
+  fi
+  printf 'installed %s %s -> %s\n' "$tool" "$ver" "$dest"
+  if [ -n "$prev" ] && [ "$prev" != "$(basename "$dest")" ]; then
+    printf '  previous kept: %s\n' "$prev"
+  fi
+}
+
+install_orcaslicer() {
+  local hit name url digest sha ver
+  hit="$(repo_release_asset OrcaSlicer/OrcaSlicer \
+    '^OrcaSlicer_Linux_AppImage_Ubuntu[0-9]+_V[0-9.]+\.AppImage$' 0)" ||
+    die "could not find a stable OrcaSlicer AppImage release"
+  [ -n "$hit" ] || die "no OrcaSlicer AppImage asset in the latest stable release"
+  IFS=$'\t' read -r name url digest <<<"$hit"
+  sha="${digest#sha256:}"
+  ver="${name#*_V}"
+  ver="${ver%.AppImage}"
+  install_appimage orcaslicer "$ver" "$url" "$sha"
+}
+
+install_openscad() {
+  local hit name url digest sha ver
+  # OpenSCAD's only non-prerelease GitHub release is 2021.01; the current
+  # releases are published as pre-releases, so take the newest with an asset.
+  hit="$(repo_release_asset openscad/openscad \
+    '^OpenSCAD-.*-x86_64\.AppImage$' 1)" ||
+    die "could not query OpenSCAD releases"
+  [ -n "$hit" ] || die "no OpenSCAD x86_64 AppImage asset found"
+  IFS=$'\t' read -r name url digest <<<"$hit"
+  sha="${digest#sha256:}"
+  ver="${name#OpenSCAD-}"
+  ver="${ver%-x86_64.AppImage}"
+  install_appimage openscad "$ver" "$url" "$sha"
+}
+
+install_freecad() {
+  local hit name url digest sha ver
+  hit="$(repo_release_asset FreeCAD/FreeCAD \
+    '^FreeCAD_.*-Linux-x86_64\.AppImage$' 0)" ||
+    die "could not find a stable FreeCAD AppImage release"
+  [ -n "$hit" ] || die "no FreeCAD AppImage asset in the latest stable release"
+  IFS=$'\t' read -r name url digest <<<"$hit"
+  sha="${digest#sha256:}"
+  ver="${name#FreeCAD_}"
+  ver="${ver%-Linux-x86_64.AppImage}"
+  install_appimage freecad "$ver" "$url" "$sha"
+}
+
+cmd_list() {
+  local tool t target
+  for tool in blender orcaslicer openscad freecad; do
+    t="$OPT/$tool"
+    if [ -L "$t" ] && [ -e "$t" ]; then
+      target="$(readlink -f "$t")"
+      printf '%-11s %s (%s)\n' "$tool" "$(basename "$target")" "$target"
+    elif [ -L "$BIN/$tool" ] && [ -e "$BIN/$tool" ]; then
+      target="$(readlink -f "$BIN/$tool")"
+      printf '%-11s %s (legacy link: %s)\n' "$tool" "$(basename "$(dirname "$target")")" "$target"
+    elif [ -e "$BIN/$tool" ]; then
+      printf '%-11s present (%s)\n' "$tool" "$BIN/$tool"
+    else
+      printf '%-11s not installed\n' "$tool"
+    fi
+  done
+}
+
+case "${1:-}" in
+  blender)
+    ensure_ready blender
+    install_blender
+    ;;
+  orcaslicer)
+    ensure_ready orcaslicer
+    install_orcaslicer
+    ;;
+  openscad)
+    ensure_ready openscad
+    install_openscad
+    ;;
+  freecad)
+    ensure_ready freecad
+    install_freecad
+    ;;
+  list) cmd_list ;;
+  -h | --help | help) usage ;;
+  '') usage; exit 1 ;;
+  *) die "unknown tool '$1' (expected: blender, orcaslicer, openscad, freecad, list)" ;;
+esac
