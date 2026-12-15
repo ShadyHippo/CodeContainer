@@ -579,14 +579,11 @@ fails on purpose. Use `uv venv` or `python3 -m venv`.
 ```bash
 make build                        # locally, on the host (recommended)
 docker compose build --build-arg NODE_MAJOR=24
+ship                              # build and push with buildah, then deploy
 ```
 
-Or push to `main`/`master` and let GitHub Actions publish to GHCR.
-
-**Prefer building on the host.** The image is ~14.4 GB unpacked and GitHub's
-Actions cache limit is 10 GB per repository, so CI caching for an image this size
-is ineffective and the runner can run short on disk. The workflow is there, but
-local builds are more reliable.
+There is no CI: the image is ~14.4 GB unpacked, so it is built and pushed with
+`buildah` where it runs, not on a hosted runner.
 
 If you pull from GHCR instead of building, the package is private by default —
 `docker login ghcr.io` with a `read:packages` PAT, or make it public.
@@ -609,7 +606,7 @@ bin/tooling                render the live toolchain into the agent rules
 scripts/preflight.sh       host checks before deploying
 scripts/no-ssh-egress.sh   block container -> tcp/22 (LAN + host)
 scripts/scratch-sweep.sh   clear scratch while the container is stopped
-.github/workflows/build.yml  build + push to GHCR
+bin/ship                   build and push with buildah, deploy via DockerDeploy
 ```
 
 ## Gotchas
