@@ -44,7 +44,10 @@ feature or extra — gets the same standard, though the class ladder still diffe
   goes to `adjudication` and stays owned until a verdict is written; a runner
   that exits with rejects on the floor is stopped, not finished.
 - Disk is a gate; scratch only under the work dir; reap orphans; delete build
-  copies when placed.
+  copies when placed. Before a job, verify mounts and that `$DISCFORGE_WORK`
+  holds two copies of the biggest title (worst-case bracket + references) and
+  the destination filesystem holds the staged `.<name>.tmp.mkv`; refuse to
+  start below that reserve.
 - Long jobs: tmux, `nice -n 10 ionice -c3`, unbuffered, kill by PID, a thread
   update every 20 min. **The monitor is read-only** — it never encodes, accepts,
   places, deletes or edits state.
@@ -198,9 +201,9 @@ runner or gate.
   kill by PID, mark a tooling failure, continue the batch.
 - **Never edit a running script.** Stop by PID, edit, relaunch; resume state
   makes that cheap.
-- **Audit caches bind to the artefact:** an audit is valid only while its job
-  sidecar is not newer. A retry re-encodes and must re-audit. A placed file's
-  size must match the audit's `size_out`.
+- **Audit caches bind to the artefact:** an audit is valid only when it is
+  newer than the job sidecar and the placed file's size matches the audit's
+  `size_out`. A retry re-encodes and must re-audit.
 - Fix permissions before handoff.
 
 ## Verify

@@ -18,18 +18,18 @@ not suggest, rank by taste, or decide what they should buy.
 |---|---|
 | `$notes remember …` | `notes capture --text …` |
 | `$notes answer <id> <field> <value>` | `notes answer <id> <field> <value>` |
-| `$notes gift <person> …` | `notes capture --kind gift --subject <person> --status stated --text …` |
-| `$notes gift <person>` (no text) | `notes list --kind gift --subject <person> [--sort date\|price]` |
-| `$notes date …` | `notes capture --kind date --subject <person> --status idea --text …` |
+| `$notes gift <role> …` | `notes capture --kind gift --subject <role> --status stated --text …` |
+| `$notes gift <role>` (no text) | `notes list --kind gift --subject <role> [--sort date\|price]` |
+| `$notes date …` | `notes capture --kind date --subject <role> --status idea --text …` |
 | `$notes family …` | `notes capture --kind family --subject family --status idea --text …` |
 | `$notes calendar <thing> on <when>` | `notes capture --kind event --status scheduled --due … --text …` |
 | `$notes schedule <thing> for <date>` | `notes schedule <id> --due … [--time …]` |
 | `$notes car <job>` | `notes capture --kind maint --subject car --status done --text …` |
 | `$notes house <job>` | `notes capture --kind maint --subject house --status done --text …` |
 | `$notes todo …` | `notes capture --kind todo --status open --text …` |
-| `$notes did <act> for <person> [every Nd]` | `notes capture --kind gesture --status done --pattern <act> --repeat-days <N> --subject <person> --due <today> --text "<act>"` |
-| `$notes last <act> for <person>` | `notes last --pattern <act> --subject <person>` |
-| `$notes did <chore>` | `notes did "<pattern>"` — records today; reuses the existing interval and anchor |
+| `$notes did <act> for <role> [every Nd]` | `notes capture --kind gesture --status done --pattern <act> [--repeat-days <N>] --subject <role> --due <today> --text "<act>"` |
+| `$notes last <act> for <role>` | `notes last --pattern <act> --subject <role>` |
+| `$notes did <chore>` | `notes did "<pattern>"` — records today; reuses the existing interval and anchor (see Rhythms for a new chore) |
 | `$notes void <id>` | `notes void <id> --reason "…"` — only on explicit instruction |
 | `$notes done <thing>` | `notes done <id>` (or `notes handle` for an occasion) |
 | `$notes handled <thing>` | `notes handle <id> --note "…"` |
@@ -41,12 +41,13 @@ not suggest, rank by taste, or decide what they should buy.
 
 ## Capture rules
 
-- `body` is the user's words, verbatim. Never paraphrase, tidy, split a
-  sentence, or merge two notes.
+- `body` is the user's words, verbatim. Never paraphrase, tidy, or merge two
+  notes into one entry.
 - Never ask a question during capture. Missing fields go in `--needs`, and the
   entry is saved regardless.
-- One command may produce several entries (two records, three gifts): split on
-  conjunctions and echo the count.
+- One message may produce several entries (two records, three gifts): split on
+  conjunctions into separate entries, each carrying its own words verbatim, and
+  echo the count.
 - Subjects are **role labels, never names**: `wife`, `daughter`, `family`,
   `car`, `van`, `house`, `me`. Never write a person's name into `subject`, and
   never guess one. If a label was wrong, fix it with
@@ -55,7 +56,8 @@ not suggest, rank by taste, or decide what they should buy.
 - If a word is ambiguous (which Jumanji, which Pandora bracelet), still save
   it, add the ambiguity to `--needs`, and say so in one line.
 - A date the user did not give is not a date you invent. Put it in `--needs`.
-- Echo exactly one line: `#id kind · subject · due · needs · attach`.
+- Echo the command's one-line confirmation, omitting fields the CLI omits when
+  empty: `ok #id kind · subject · due · needs · attach`.
 
 ## Recall rules
 
@@ -87,6 +89,9 @@ interval. Each time it happens, record one entry; the brief collapses them into
 - Never invent an interval the user did not say.
 - `$notes last flowers for wife` answers "when was the last time" from the
   newest entry; say `never recorded` when there is none.
+- A chore not on record is refused: start it with `notes did "<pattern>" --new`,
+  then set its cadence with `notes rhythm "<pattern>" --every <N>
+  [--on <weekday>] [--next-due <date>]`.
 
 ## Handled and done
 
@@ -117,19 +122,24 @@ When the user gives a date for something ("we're going on the 14th"), use
 
 `notes report` prints the brief as markdown, already shaped for the thread. Post
 it as-is — do not summarise, reorder, add commentary, or wrap it in a code
-fence. The formatting *is* the brief: a fence turns every row back into a
-fixed-width line that the reader cannot align on a phone.
+fence. There is no period filter: it always prints the whole brief with today,
+7d, 30d and 12mo buckets; do not claim it was narrowed to a week or month. The
+formatting *is* the brief: a fence turns every row back into a fixed-width line
+that the reader cannot align on a phone.
 
 For a scheduled morning run:
 
 ```
-notes deliver --date <today>      # prints the artifact, or "owned by another run"
-# post the output as-is
+notes deliver --date <today>      # prints the brief, or a control/failure line
+# post only when it is the markdown brief, then:
 notes delivered --date <today> --thread <this thread id>
 ```
 
-If `notes deliver` prints `owned by another run`, post nothing and end.
-If it fails, run `notes failed --date <today>` and post the error once.
+`notes deliver` can print control lines instead of the brief: `not today`,
+`before 07:00`, `already delivered`, or `owned by another run`. Post nothing
+and end on any of those. If it prints `Report <date> failed after repeated
+attempts.`, post that line once. If it exits with an error, run
+`notes failed --date <today>` and post the error once.
 `notes report --format text` still prints the old terminal columns; the
 scheduled run must not use it.
 

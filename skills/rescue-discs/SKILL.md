@@ -45,13 +45,12 @@ curl -s http://optical-control:9000/health
 curl -s http://optical-control:9000/drives
 ```
 
-Known hardware on this box (verify, do not assume):
-
-| Device | Model | Notes |
-|---|---|---|
-| `/dev/sr0`, `/dev/sr1` | HL-DT-ST BD-RE WH16NS60 | Blu-ray; USB 3 on `sr1` had reset storms under MakeMKV |
-| `/dev/sr2` | hp CDDVDW SN-208DB | DVD; accepts `SET CD SPEED` |
-| `/dev/sr3` | MATSHITA DVD-RAM UJ890 | DVD; accepts `SET CD SPEED` |
+Drives move and get unplugged; enumerate them fresh with the commands above and
+pick the drive by label/path, never by a remembered index. Last seen on this box
+(2026-12-14): `/dev/sr0` MATSHITA DVD-RAM UJ890, `/dev/sr2` hp CDDVDW SN-208DB
+(both DVD; the snapshot showed no Blu-ray drive attached). If a BD-RE
+WH16NS60 appears, remember USB 3 reset storms under MakeMKV were seen on it;
+the drive numbers may be different when it returns.
 
 Device access:
 
@@ -205,38 +204,59 @@ disc.
 
 ## 3. Image — always raw first
 
+Fast sweep first, then slow retries on what failed. The opening pass runs at
+high speed with trimming and scraping disabled, so the readable bulk of a disc
+is imaged in minutes instead of an hour (or days):
+
 ```sh
+mkdir -p /mnt/rips/_discwork
 LABEL=CHERNOBYL_DISC1          # from blkid
 ISO=/mnt/rips/_discwork/$LABEL.iso
 MAP=/mnt/rips/_discwork/$LABEL.log
 
-ddrescue -d -b 2048 -r3 /dev/sr1 "$ISO" "$MAP"
+ddrescue -d -b 2048 --no-trim --no-scrape -r0 /dev/sr1 "$ISO" "$MAP"
 ```
 
 - `-b 2048` — sector size for DVD/Blu-ray.
 - `-d` — direct access (bypass cache where possible).
-- `-r3` — retry bad areas three times before giving up.
+- `--no-trim --no-scrape -r0` — copying + sweeping only: rescue every readable
+  block and map the failures; no per-sector trimming, scraping or retries yet.
+  Do **not** add `--no-sweep` here: sweeping is what reads the non-tried blocks
+  the copying passes skipped after read errors (without it a rough disc ends
+  with gigabytes still non-tried).
 - Keep the map/log. It is the evidence of what was recovered.
 
 ### Speed ladder
 
-Start slow, then widen. Set speed with `optical-control`:
+Start fast, then step down. A healthy disc finishes in the opening sweep;
+later passes only touch the failed areas. Set speed with `optical-control`:
 
 ```sh
-curl -s -XPOST http://optical-control:9000/drive/sr1/speed -d '{"kbps":1385}'   # DVD 1x
-curl -s -XPOST http://optical-control:9000/drive/sr1/speed -d '{"preset":"bd1x"}' # BD 1x
+curl -s -XPOST http://optical-control:9000/drive/sr1/speed -d '{"kbps":5540}'   # DVD 4x
+curl -s -XPOST http://optical-control:9000/drive/sr1/speed -d '{"preset":"bd4x"}' # BD 4x
 ```
 
 Run passes at:
 
-1. **1×** — lowest noise/error rate; best for the worst areas.
-2. **2×**
-3. **4×**
-4. **max**
+1. **4× sweep** (or drive max) — opening fast sweep with
+   `--no-trim --no-scrape -r0`. Skip to 2× if the disc is visibly
+   delaminated/rotted or the drive vibrates.
+2. **4× retry** — default trim/sweep/scrape pass over the failed areas only,
+   with `-r1` to retry any bad sectors once at this speed.
+3. **2× retry** — `-r1` pass over what remains.
+4. **1× retry** — `-r1` pass at the lowest noise/error rate; best for the
+   worst areas.
 
-Between passes, `ddrescue` reads only the missing areas. Use a different drive
-for another pass if one is marginal; use reverse reads if supported
-(`--reverse`) to approach a bad patch from the other side.
+Notes:
+
+- In ddrescue 1.30 `-r n` is the number of **retry passes over bad sectors**
+  (default `0`), not a per-sector retry count. Bad sectors marked on a
+  previous run are only retried when `-r` is nonzero, so each later ladder
+  rung needs `-r1`; avoid `-r3+` on rough discs, since each extra pass
+  multiplies runtime.
+- Between passes, `ddrescue` reads only the missing areas. Use a different
+  drive for another pass if one is marginal; use reverse reads if supported
+  (`--reverse`) to approach a bad patch from the other side.
 
 **Flatline proof before giving up:** three consecutive passes at three
 different speeds with **zero additional bytes recovered**. Record the map
@@ -253,7 +273,7 @@ outputs.
 
 ```sh
 mkdir -p /mnt/rips/_discwork/$LABEL.dvd
-7z x -o/mnt/rips/_discwork/$LABEL.dvd "$ISO"
+7z x -o"/mnt/rips/_discwork/$LABEL.dvd" "$ISO"
 ffmpeg -f dvdvideo -title 1 -i /mnt/rips/_discwork/$LABEL.dvd \
   -map 0 -c copy "/mnt/rips/_discwork/$LABEL.mkv"
 ```
@@ -265,18 +285,24 @@ audio/subtitle stream (`-map 0`, `-c copy`).
 
 ```sh
 mkdir -p /mnt/rips/_discwork/$LABEL.bd
-7z x -o/mnt/rips/_discwork/$LABEL.bd "$ISO" \
+7z x -o"/mnt/rips/_discwork/$LABEL.bd" "$ISO" \
   -x'!BDMV/STREAM*' -x'!AACS*' -x'!AACS_bd*' -x'!AACS2*'
 
+# libaacs must resolve or aacsdec/aacsudf fail to start:
+ldd /root/Projects/hk-archive/tools/aacsdec | grep libaacs
 /root/Projects/hk-archive/tools/aacsdec "$ISO" \
   /root/.config/aacs/KEYDB.cfg /mnt/rips/_discwork/$LABEL.bd/BDMV/STREAM
 
+# 800 is only an example: identify the main-feature playlist first
+# (bdplaylist <bd-dir> <playlist-id> [keydb] lists its streams/chapters).
 ffmpeg -playlist 800 -i "bluray:/mnt/rips/_discwork/$LABEL.bd" \
   -map 0 -c copy "/mnt/rips/_discwork/$LABEL.mkv"
 ```
 
 `aacsdec` verifies every 6144-byte unit and refuses to write plaintext if AACS
-init fails. If the disc is not in the keydb, try the archived keydb at
+init fails. It needs `libaacs.so.0` (the libaacs runtime); if `ldd` above or a
+run reports `libaacs.so.0` missing, provide that library before concluding the
+keys are wrong. If the disc is not in the keydb, try the archived keydb at
 `/mnt/handoff/HKArchive/latest/keydb/KEYDB.cfg`; if it still fails, the disc
 needs a key that is not available — report it, do not fake it. UHD/AACS2 is
 harder; `aacsdec` may not cover it; say so.
@@ -311,8 +337,8 @@ Report separately:
 
 1. `blkid -p` + `/drive/<d>/disc` + look at the disc; clean radially.
 2. Map the drive by label; ignore old `sr` numbers.
-3. `ddrescue -d -b 2048 -r3` at 1×.
-4. Passes at 2×, 4×, max; another drive if needed; reverse if supported.
+3. Fast sweep: `ddrescue -d -b 2048 --no-trim --no-scrape -r0` at 4× (or max).
+4. Retry failures at 4× → 2× → 1× with `-r1`; another drive if needed; reverse if supported.
 5. Flatline proof: 3 passes / 3 speeds / zero gain.
 6. `ddrescuelog -t`; record gaps.
 7. Extract/decrypt (DVD: 7z+ffmpeg; BD: aacsdec+ffmpeg).

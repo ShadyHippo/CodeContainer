@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // council — a self-grading model council that hill-climbs toward unanimity.
 //
-// Deliberately cheap by construction: every member and judge is a model whose
-// advertised price is free or under a blended $/Mtok ceiling, so a full run
-// costs fractions of a cent. Members answer independently, grade each other's
+// Deliberately low-cost by construction: the roster prefers free or
+// under-ceiling models and always includes the three pinned seats (GLM 5.3,
+// DeepSeek V4.1 Flash, MiMo v2.6 Flash). A full run is cheap, not free.
+// Members answer independently, grade each other's
 // answers (anonymised, self-scores excluded), and the harshest critic rewrites
 // the incumbent until every judge clears the bar or the run plateaus.
 //
@@ -813,7 +814,7 @@ async function writeReport(dir, task, members, history, incumbent, meter, ms) {
 // main
 // ---------------------------------------------------------------------------
 
-const HELP = `council — five too-cheap-to-meter models that grade and hill-climb a task
+const HELP = `council — a low-cost model bench that grades and hill-climbs a task
 
 usage:
   council roster [--json] [--refresh] [--check] [--count N] [--ceiling USD] [--free-only]

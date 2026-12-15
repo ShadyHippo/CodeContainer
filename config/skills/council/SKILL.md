@@ -1,6 +1,6 @@
 ---
 name: council
-description: Run a review or hill climb through three models — GLM 5.3, DeepSeek V4.1 Flash and MiMo v2.6 Flash — and loop until every member scores the work 9/10 or better, or the run plateaus. The members are free or near-free, so rounds cost pennies and there is no spend cap. Trigger this if the user says "council", "council this", "put it past the council", "have the council grade/improve X", or asks for multi-model review before committing to an answer.
+description: Run a review or hill climb through three models — GLM 5.3, DeepSeek V4.1 Flash and MiMo v2.6 Flash — and loop until every member scores the work 9/10 or better, or the run plateaus. The members are low-cost, so rounds are cheap and there is no spend cap. Trigger this if the user says "council", "council this", "put it past the council", "have the council grade/improve X", or asks for multi-model review before committing to an answer.
 ---
 
 # Council
@@ -10,10 +10,10 @@ flag and requests a fresh review. Repeat until every member scores 9/10 or
 better, or two rounds in a row bring no improvement — then report the plateau
 honestly.
 
-The members are deliberately cheap: free or near-free models, chosen so a long
-loop costs pennies. There is no spend cap. The tradeoff is real: a 9 from this
-bench is not a 9 from a frontier model, so use the council to find and fix
-weaknesses, not to certify quality.
+The members are deliberately low-cost, chosen so a long loop stays cheap.
+There is no spend cap. The tradeoff is real: a 9 from this bench is not a 9
+from a frontier model, so use the council to find and fix weaknesses, not to
+certify quality.
 
 ## The seats
 

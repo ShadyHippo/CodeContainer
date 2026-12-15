@@ -60,10 +60,15 @@ promising a duration.
   and `mv`'d over (§6) — same filesystem, so the rename is atomic; the
   half-muxed temp is the only thing that may exist in the library before
   verification, and it is deleted whenever the job ends without a rename.
-- Check the mounts before writing anything, as in organize-rips §0.1.
+- Check the mounts before writing anything:
+  ```sh
+  findmnt -T "$DISCFORGE_WORK" -no SOURCE,TARGET,FSTYPE,OPTIONS | head -1
+  findmnt -T "<destination dir>" -no SOURCE,TARGET,FSTYPE,OPTIONS | head -1
+  ```
 - **Free space is a gate.** The temp replacement is a whole extra copy on the
-  destination filesystem: check that filesystem against organize-rips §5's
-  reserve, and `$DISCFORGE_WORK`, before muxing.
+  destination filesystem: both `$DISCFORGE_WORK` (a pool with room for two
+  copies of the biggest title) and the destination (room for the whole
+  `.<name>.tmp.mkv`) must clear that reserve before muxing.
 
 ## 1. Provenance and scope
 
