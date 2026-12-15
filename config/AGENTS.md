@@ -184,10 +184,14 @@ directories `777`, letting Krusader (`nobody:users`, 99:100) move them. After
 anything that reproduces restrictive modes (`rsync -a`, `cp -a`, `tar`, some
 git checkouts), or in a pre-existing directory, fix it:
 
-    chown -R 99:100 <dir> && chmod -R a+rwX <dir>
+    chown -R 99:100 <dir>
+    find <dir> -type d -exec chmod 777 {} +
+    find <dir> -type f -exec chmod 666 {} +
 
-Use numbers (`nobody` is 65534 inside this image, 99 on Unraid). Capital `X`
-keeps directories `777` and files `666` without making media executable.
+Use numbers (`nobody` is 65534 inside this image, 99 on Unraid). Set files and
+directories explicitly like this: on the Unraid `shfs` handoff mount
+`chmod -R a+rwX` was observed to leave media files `777` (executable) instead of
+`666`.
 
 ## Building container images
 

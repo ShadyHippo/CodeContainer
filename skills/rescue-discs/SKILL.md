@@ -359,20 +359,25 @@ and confirm `/dev/srN` exists (recreate missing nodes with
 - MakeMKV preserves every audio/subtitle stream.
 - If ddrescue is holding the drive, `kill -INT` it first (it saves its map;
   keep it as backup), then let MakeMKV use the drive.
-- Verify every output: `ffmpeg -v error -i file.mkv -f null -`. Harmless
-  null-muxer `non monotonically increasing dts` lines can appear on DVD rips;
-  treat actual `mpeg2video`/`ac3` decoder errors as failures.
+- Verify every output (video): `f=file.mkv; rc=0; out=$(ffmpeg -nostdin -v error -err_detect explode -i "$f" -map 0:v:0 -f null - 2>&1) || rc=$?; bad=$(printf '%s\n' "$out" | grep -Ev 'Application provided invalid, non monotonically increasing dts' | grep -v '^$' || true)` — non-zero `rc` or non-empty `bad` is a failure. ffmpeg can exit 0 on decoder errors; the filtered stderr check (`bad`) is the failure test. Harmless non-monotonic DTS lines can appear on DVD rips. This checks only the first video stream; sample-decode audio/subtitles too when that matters.
 - Check the MakeMKV log for `MSG:2003`/`Scsi error` messages. If MakeMKV
   genuinely reports read errors, then fall back to the ddrescue ladder.
-- **Never rip the "Play All" duplicate.** `makemkvcon mkv ... all` also rips
+- **Prefer per-title rips; never stage a Play All duplicate.** `makemkvcon mkv ... all` also rips
   compilation "Play All" titles (often 1.5–6+ GB, duplicating every episode;
   common on TV discs). MakeMKV auto-skips exact duplicate titles
   (`MSG:3027 ... is equal to title #... and was skipped`) but **not**
-  Play All/compilations.
+  Play All/compilations. `all` is fine as a quick rescue pass to rip every
+  title; prune play-alls only in dedup after frame-hash proof.
   - Run `info dev:/dev/srN` first; map each title id (`TINFO:<id>` index,
     0-based) to its duration `,9,0`, size `,10,0`, and output name `,27,0`.
-    The Play All title is the longest one whose duration/size equals the sum
-    of the episodes (usually the first `B1_t00`).
+    Any title whose duration is roughly the sum of two or more shorter titles
+    can be a play-all: a full-season play-all, pair-wise play-alls (two
+    episodes, ~42 min), or a compilation of extras/deleted-scene reels. A join
+    can trim/repeat up to a couple of seconds, so duration need not match
+    exactly. Check every long title, not just the longest. When clearly a
+    play-all, omit it from the per-title script; when uncertain, rip it anyway
+    and leave it for dedup's frame-hash proof — never skip an unidentified long
+    title.
   - `mkv` accepts `all` or **one title id at a time**; a comma-separated list
     prints usage on MakeMKV v2.0.0. To rip only episodes + extras, script one
     invocation per chosen id:
@@ -388,8 +393,8 @@ and confirm `/dev/srN` exists (recreate missing nodes with
       [ "$rc" -ne 0 ] && break
     done
     ```
-    Pick the id list from `info`, excluding the Play All title. Each
-    invocation re-scans the disc, so allow startup overhead per title.
+    Pick the id list from `info`, excluding every identified play-all/compilation
+    title. Each invocation re-scans the disc, so allow startup overhead per title.
   - Run MakeMKV for **one disc at a time**. Two instances scanning both drives
     concurrently can race CSS authentication and log a spurious
     `MSG:2003 ... READ OF SCRAMBLED SECTOR WITHOUT AUTHENTICATION` against
@@ -444,7 +449,10 @@ harder; `aacsdec` may not cover it; say so.
 
 - `ddrescuelog -t "$MAP"` — read errors and unread bytes.
 - `ffprobe` every output: duration, video, all audio, all subtitles.
-- Sample-decode the start, middle and end (`ffmpeg -v error -ss … -t 60 … -f null -`).
+- Sample-decode the start, middle and end with the same `-nostdin -err_detect explode` check as §3b
+  (`ffmpeg -nostdin -v error -err_detect explode -ss … -t 60 … -map 0:v:0 -f null -`, filtering the
+  non-monotonic DTS notice) — a zero exit that hides decoder errors is not a pass. Check audio too where
+  relevant.
 - Compare track counts with the source; fewer tracks = failed.
 - Write `GAPS.txt` at the series/film root: exact missing episode/title, byte
   range if known, and what was tried. Never hide a gap.
@@ -462,7 +470,7 @@ Report separately:
 - Do not stop ARM jobs or other agents' work.
 - Keep maps/logs under `/mnt/rips/_discwork/`; do not put intermediates on the
   library.
-- Before handoff: `chown -R 99:100 <dir>` and `chmod -R a+rwX <dir>`.
+- Before handoff: `chown -R 99:100 <dir>`, then set modes explicitly — `find <dir> -type d -exec chmod 777 {} +` and `find <dir> -type f -exec chmod 666 {} +`; `chmod -R a+rwX` left media files 777 (executable) on the handoff `shfs` mount.
 - If a disc is unrecoverable, say so plainly; a reported gap is a success, a
   silent stitch is a failure.
 
@@ -475,7 +483,9 @@ Report separately:
    the disc is CSS or errors look regular/alternating/too clean: build
    `makemkv_shim.so`, `LD_LIBRARY_PATH=/root/.local/lib`,
    `LD_PRELOAD`, `makemkvcon -r --minlength=0 mkv dev:/dev/srN all <dir>`
-   (after `mkdir -p <dir>`).
+   (after `mkdir -p <dir>`; `all` is a quick rescue pass and may include
+   play-all/compilation titles — identify every long title with dedup's frame
+   proof or prefer per-title rips from §3b before staging).
    Auth fixes CSS fake bad sectors; verify decode.
 4. Only if MakeMKV fails: fast sweep
    `ddrescue -d -b 2048 --no-trim --no-scrape -r0` at 4× (or max).

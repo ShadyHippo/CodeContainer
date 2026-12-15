@@ -647,8 +647,11 @@ scripts/scratch-sweep.sh   clear scratch while the container is stopped
   needs write permission on the *directory*, not the file. Files copied with
   modes preserved (`rsync -a`, `cp -a`, `tar`) and directories created before
   this change can still be `755 root:root`, which blocks moves: fix with
-  `chown -R 99:100 <dir> && chmod -R a+rwX <dir>`. Use `99`, not `nobody`:
-  inside this image `nobody` is `65534`, Unraid's is `99`.
+  `chown -R 99:100 <dir>`, then `find <dir> -type d -exec chmod 777 {} +` and
+  `find <dir> -type f -exec chmod 666 {} +`. Set the modes explicitly: on the
+  Unraid `shfs` handoff mount `chmod -R a+rwX` was observed to leave media files
+  `777` (executable). Use `99`, not `nobody`: inside this image `nobody` is
+  `65534`, Unraid's is `99`.
 - **Ports 30000-30099 must be free** on the host if you publish them (bridged
   mode), and must not sit inside the Linux ephemeral range (32768-60999).
   With an own LAN address there is no range to reserve.

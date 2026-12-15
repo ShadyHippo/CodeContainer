@@ -51,7 +51,7 @@ feature or extra — gets the same standard, though the class ladder still diffe
 - Long jobs: detached with `setsid nohup`, `nice -n 10 ionice -c3`, unbuffered,
   kill by PID, a thread update every 20 min. **The monitor is read-only** — it
   never encodes, accepts, places, deletes or edits state.
-- Handoff: `chown -R 99:100`; `chmod -R a+rwX` (dirs 777, files 666).
+- Handoff: `chown -R 99:100 <dir>`; set modes explicitly (`find <dir> -type d -exec chmod 777 {} +`, `find <dir> -type f -exec chmod 666 {} +`). Do not rely on `chmod -R a+rwX` — on the handoff `shfs` mount it left media files 777 (executable).
 
 ## Find and identify
 
@@ -70,7 +70,9 @@ extra, ~2 h with chapters = play-all. `extras/` can hold the real episodes.
   duplicate; verify by duration, not filename.
 - **Byte-identical content across discs** is one extra placed once at series
   level. Short parts whose durations sum to a longer title are that title split
-  into chapters — place the play-all, record the parts.
+  into chapters. When staging raw rips with `dedup-prep-rips`, that skill
+  overrides this: parts are the deliverable and a play-all is deleted only after
+  frame-hash proof. Otherwise place the play-all and record the parts.
 - **A film-named file may be a featurette, and a film folder may hold extras
   only.** Confirm the class by runtime and content before naming or placing.
 - **Naming extras:** sample 9 frames — 2/5/8/12/18 s and 25/50/75/93 % — to
