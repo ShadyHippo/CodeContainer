@@ -454,7 +454,185 @@ ensure_opencode() {
   return 0
 }
 
+# --- OpenCode: register the desktop MCP server -------------------------------
+# OpenCode V2 reads local MCP servers from the global JSONC config under
+# mcp.servers.<name> ({type:"local", command:[...]}). That file is user-owned
+# and may hold comments, custom providers and agents, so never rewrite it:
+# use OpenCode's own `mcp add` (which preserves unrelated config) and only
+# when no desktop entry exists yet. An existing entry — even disabled or
+# customised — is left alone.
+OPENCODE_DESKTOP_MCP="${OPENCODE_DESKTOP_MCP:-/usr/local/bin/desktop-mcp}"
+OPENCODE_MCP_NAME=desktop
+
+opencode_config_scan() {  # config_dir -> configured|legacy|missing|nofile|invalid <TAB> detail
+  python3 - "$1" "$OPENCODE_MCP_NAME" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+config_dir = Path(os.path.expanduser(sys.argv[1]))
+name = sys.argv[2]
+paths = [config_dir / "opencode.jsonc", config_dir / "opencode.json"]
+existing = [path for path in paths if path.is_file()]
+if not existing:
+    print("nofile")
+    raise SystemExit(0)
+
+
+def strip_jsonc(text):
+    out = []
+    i = 0
+    n = len(text)
+    in_string = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] in "\r\n":
+                    out.append(text[i])
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    cleaned = "".join(out)
+    result = []
+    in_string = False
+    escape = False
+    for index, ch in enumerate(cleaned):
+        if in_string:
+            result.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            result.append(ch)
+            continue
+        if ch == ",":
+            j = index + 1
+            while j < len(cleaned) and cleaned[j] in " \t\r\n":
+                j += 1
+            if j < len(cleaned) and cleaned[j] in "}]":
+                continue
+        result.append(ch)
+    return "".join(result)
+
+
+valid_paths = []
+first_invalid = None
+for path in existing:
+    try:
+        cleaned = strip_jsonc(path.read_text(errors="replace").lstrip("\ufeff")).strip()
+    except OSError as error:
+        message = " ".join(str(error).split())
+        if first_invalid is None:
+            first_invalid = f"{path}: {message}"
+        continue
+    if not cleaned:
+        # Empty or comment-only JSONC is an empty config, not an error: let
+        # OpenCode's own CLI add the entry.
+        continue
+    try:
+        data = json.loads(cleaned)
+    except ValueError as error:
+        message = " ".join(str(error).split())
+        if first_invalid is None:
+            first_invalid = f"{path}: {message}"
+        continue
+    if not isinstance(data, dict):
+        if first_invalid is None:
+            first_invalid = f"{path}: top level is not an object"
+        continue
+    valid_paths.append((path, data))
+    mcp = data.get("mcp")
+    if isinstance(mcp, dict):
+        servers = mcp.get("servers")
+        if isinstance(servers, dict) and name in servers:
+            entry = servers[name]
+            status = "configured" if isinstance(entry, dict) else "legacy"
+            print(f"{status}\t{path}")
+            raise SystemExit(0)
+        if name in mcp:
+            print(f"legacy\t{path}")
+            raise SystemExit(0)
+if first_invalid is not None:
+    print(f"invalid\t{first_invalid}")
+elif valid_paths:
+    print(f"missing\t{valid_paths[0][0]}")
+else:
+    print("nofile")
+PY
+}
+
+ensure_desktop_mcp_config() {
+  if ! command -v opencode >/dev/null 2>&1; then
+    echo "[entrypoint] desktop-mcp wiring skipped: opencode not installed"
+    return 0
+  fi
+  local config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+  local scan status detail log=/tmp/opencode-mcp-add.log
+  scan="$(opencode_config_scan "$config_dir" 2>/dev/null || true)"
+  status="${scan%%$'\t'*}"
+  detail="${scan#*$'\t'}"
+  case "$status" in
+    configured)
+      echo "[entrypoint] desktop MCP already registered in ${detail}"
+      return 0
+      ;;
+    legacy)
+      echo "[entrypoint] desktop MCP already present (legacy key) in ${detail}; leaving config untouched"
+      return 0
+      ;;
+    invalid)
+      echo "[entrypoint] !! desktop-mcp not wired: cannot parse ${detail}; leaving config untouched"
+      return 0
+      ;;
+    missing|nofile)
+      ;;
+    *)
+      echo "[entrypoint] !! desktop-mcp wiring skipped: config scan failed (${scan:-no output})"
+      return 0
+      ;;
+  esac
+  if timeout 30 opencode mcp add "$OPENCODE_MCP_NAME" --global -- "$OPENCODE_DESKTOP_MCP" >"$log" 2>&1; then
+    echo "[entrypoint] wired desktop MCP into OpenCode config: $(tail -n 1 "$log")"
+  else
+    echo "[entrypoint] !! failed to register desktop MCP in OpenCode (see $log)"
+    tail -n 3 "$log" 2>/dev/null | sed 's/^/[entrypoint]   /'
+  fi
+  return 0
+}
+
 ensure_opencode
+ensure_desktop_mcp_config
 
 # --- misplaced-clone guard ----------------------------------------------------
 # Projects live at $PROJECTS_DIR, which is mounted. Code cloned anywhere

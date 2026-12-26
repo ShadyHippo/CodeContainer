@@ -1,0 +1,1085 @@
+#!/usr/bin/env python3
+"""doctor - read-only self-check for this CodeContainer.
+
+  doctor           run grouped checks and print PASS/WARN/FAIL plus a summary
+  doctor --json    print the same checks and summary as JSON
+  doctor --help    show this help
+
+Read-only and safe: no network calls, no persistent state changes (the daemon
+ping is a read-only socket probe and version checks do not mutate screen
+state), and every subprocess check has a timeout. Exit status is 1 only when a
+check FAILs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import grp
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
+TIMEOUT = 10
+
+Result = Tuple[str, str]
+CheckFn = Callable[[], Result]
+
+CHECKS: List[Tuple[str, str, CheckFn]] = []
+
+
+def check(group: str, name: str) -> Callable[[CheckFn], CheckFn]:
+    def add(fn: CheckFn) -> CheckFn:
+        CHECKS.append((group, name, fn))
+        return fn
+
+    return add
+
+
+# ------------------------------------------------------------------ helpers
+
+
+def run(cmd: Sequence[str], timeout: float = TIMEOUT) -> Tuple[Optional[int], str, str]:
+    """Run cmd with no stdin and no controlling terminal. rc is None on error/timeout."""
+    try:
+        proc = subprocess.Popen(
+            list(cmd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as error:
+        return None, "", str(error)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait()
+        return None, "", f"timed out after {timeout:g}s"
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def safe_read_regular(path: Path, limit: int) -> Tuple[Optional[bytes], Optional[str]]:
+    """Read a regular file owned by this uid without following symlinks or
+    blocking on a FIFO/special file. Returns (bytes, None) or (None, reason)."""
+    try:
+        st = path.lstat()
+    except OSError as error:
+        return None, str(error)
+    if stat.S_ISLNK(st.st_mode):
+        return None, "is a symlink"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "is not a regular file"
+    if st.st_uid != os.getuid():
+        return None, f"owned by uid {st.st_uid}, expected {os.getuid()}"
+    if st.st_size > limit:
+        return None, f"is too large ({st.st_size} bytes)"
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as error:
+        return None, str(error)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, "is not a regular file"
+        if fst.st_uid != os.getuid():
+            return None, f"owned by uid {fst.st_uid}, expected {os.getuid()}"
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                return None, f"is too large (>{limit} bytes)"
+        return b"".join(chunks), None
+    except OSError as error:
+        return None, str(error)
+    finally:
+        os.close(fd)
+
+
+def first_line(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()[:160]
+    return ""
+
+
+def strip_jsonc(text: str) -> str:
+    """Drop // and /* */ comments and trailing commas, preserving strings."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] in "\r\n":
+                    out.append(text[i])
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    cleaned = "".join(out)
+    result: List[str] = []
+    in_string = False
+    escape = False
+    for index, ch in enumerate(cleaned):
+        if in_string:
+            result.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            result.append(ch)
+            continue
+        if ch == ",":
+            j = index + 1
+            while j < len(cleaned) and cleaned[j] in " \t\r\n":
+                j += 1
+            if j < len(cleaned) and cleaned[j] in "}]":
+                continue
+        result.append(ch)
+    return "".join(result)
+
+
+def gib(n: int) -> float:
+    return n / (1024**3)
+
+
+# ---------------------------------------------------------------- binaries
+
+# Order follows the documented toolchain. These are installed in the image (or
+# baked via mise) and expected on PATH.
+BINARIES = [
+    "python3",
+    "node",
+    "npm",
+    "pnpm",
+    "bun",
+    "deno",
+    "go",
+    "java",
+    "cargo",
+    "rustc",
+    "ffmpeg",
+    "ffmpeg-vmaf",
+    "ffprobe",
+    "magick",
+    "pandoc",
+    "typst",
+    "git",
+    "gh",
+    "jq",
+    "rg",
+    "tmux",
+    "desktop",
+    "screens",
+    "desktop-mcp",
+    "screens-view",
+    "doctor",
+    "buildah",
+    "psql",
+    "mariadb",
+    "redis-server",
+    "sqlite3",
+]
+# Go, Java and Rust are provisioned by mise on boot; missing them is a warning,
+# not a broken image (a project can also install its own toolchain).
+OPTIONAL_BINARIES = {"go", "java", "cargo", "rustc"}
+
+
+def make_binary_check(name: str) -> CheckFn:
+    optional = name in OPTIONAL_BINARIES
+
+    def fn() -> Result:
+        found = shutil.which(name)
+        if found:
+            return PASS, found
+        if optional:
+            return WARN, "not on PATH (mise-managed; check `mise install`)"
+        return FAIL, "not found on PATH"
+
+    return fn
+
+
+for _name in BINARIES:
+    check("binaries", _name)(make_binary_check(_name))
+
+
+# ------------------------------------------------------------ screens subsystem
+
+
+def screens_dir() -> Path:
+    override = os.environ.get("CODECONTAINER_SCREENS_DIR", "").strip()
+    return Path(os.path.expanduser(override)) if override else Path("/tmp/codecontainer-screens")
+
+
+def make_command_check(name: str, why: str = "") -> CheckFn:
+    def fn() -> Result:
+        found = shutil.which(name)
+        if found:
+            return PASS, found
+        return FAIL, f"not found on PATH{(' (' + why + ')') if why else ''}"
+
+    return fn
+
+
+for _cmd, _why in (
+    ("Xvfb", "private X display"),
+    ("openbox", "window manager"),
+    ("x11vnc", "VNC server"),
+    ("websockify", "noVNC bridge"),
+    ("xdotool", "pointer/keyboard input"),
+    ("xprop", "window properties"),
+    ("xwininfo", "window geometry"),
+    ("import", "screenshots"),
+    ("xdpyinfo", "desktop-mcp screen verification"),
+    ("xmodmap", "keymap helpers"),
+    ("xrdb", "X resources"),
+    ("xterm", "default terminal app"),
+):
+    check("screens", _cmd)(make_command_check(_cmd, _why))
+
+
+@check("screens", "noVNC")
+def screens_novnc() -> Result:
+    root = Path(os.environ.get("NOVNC_WEB", "/usr/share/novnc"))
+    vnc_html = root / "vnc.html"
+    if root.is_dir() and vnc_html.is_file():
+        return PASS, f"{vnc_html} present"
+    if not root.is_dir():
+        return FAIL, f"noVNC web root not found at {root}"
+    return FAIL, f"{root} exists but vnc.html is missing"
+
+
+@check("screens", "state-dir")
+def screens_state_dir() -> Result:
+    path = screens_dir()
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return PASS, f"{path} not created yet (no screen started)"
+    except OSError as error:
+        return WARN, f"cannot inspect {path}: {error}"
+    if stat.S_ISLNK(st.st_mode):
+        return FAIL, f"{path} is a symlink (unexpected for a state directory)"
+    if not stat.S_ISDIR(st.st_mode):
+        return FAIL, f"{path} exists but is not a directory"
+    mode = stat.S_IMODE(st.st_mode)
+    if st.st_uid != os.getuid():
+        return FAIL, f"{path} owned by uid {st.st_uid}, expected {os.getuid()} (mode {mode:04o})"
+    if mode & 0o077:
+        return FAIL, f"{path} mode {mode:04o} is broader than 0700"
+    if not os.access(path, os.W_OK | os.X_OK):
+        return FAIL, f"{path} is not writable by uid {os.getuid()} (mode {mode:04o})"
+    return PASS, f"{path} (owner uid {st.st_uid}, mode {mode:04o})"
+
+
+@check("screens", "daemon")
+def screens_daemon() -> Result:
+    state = screens_dir()
+    sock_path = state / "ctl.sock"
+    if state.is_symlink() or not state.is_dir():
+        return WARN, f"daemon not running (no usable state dir at {state})"
+    try:
+        st = sock_path.lstat()
+    except FileNotFoundError:
+        return WARN, f"daemon not running (no ctl.sock under {state})"
+    except OSError as error:
+        return WARN, f"cannot inspect {sock_path}: {error}"
+    if not stat.S_ISSOCK(st.st_mode):
+        return WARN, f"{sock_path} exists but is not a socket"
+    # Read-only liveness probe: use the daemon's ping op, never start it.
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(1.5)
+            conn.connect(str(sock_path))
+            conn.sendall(b'{"op":"ping"}\n')
+            data = b""
+            while b"\n" not in data and len(data) < 4096:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+    except OSError as error:
+        return WARN, f"daemon not answering on {sock_path} (stale socket?): {error}"
+    line = data.split(b"\n", 1)[0].strip()
+    if not line:
+        return WARN, f"daemon accepted {sock_path} but gave no ping reply"
+    try:
+        reply = json.loads(line.decode("utf-8", "replace"))
+    except ValueError:
+        return WARN, f"daemon ping reply from {sock_path} is not JSON"
+    if isinstance(reply, dict) and reply.get("ok"):
+        pid = reply.get("pid")
+        suffix = f" (pid {pid})" if isinstance(pid, int) else ""
+        return PASS, f"daemon answered ping on {sock_path}{suffix}"
+    if isinstance(reply, dict) and isinstance(reply.get("error"), str):
+        # Older daemons may not implement ping; a connected socket still shows
+        # something is listening, but flag the stale protocol.
+        return PASS, f"daemon listening on {sock_path} (ping unsupported: {reply['error']})"
+    return WARN, f"daemon ping on {sock_path} returned {reply!r}"
+
+
+def read_xauth_fallback_spaces() -> List[str]:
+    """Screen numbers whose xvfb.log records a fallback to unauthenticated -ac."""
+    state = screens_dir()
+    try:
+        st = state.lstat()
+    except OSError:
+        return []
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return []
+    spaces_root = state / "spaces"
+    try:
+        rst = spaces_root.lstat()
+    except OSError:
+        return []
+    if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode) or rst.st_uid != os.getuid():
+        return []
+    try:
+        entries = sorted(spaces_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    found: List[str] = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            est = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(est.st_mode) or not stat.S_ISDIR(est.st_mode):
+            continue
+        data, error = safe_read_regular(entry / "xvfb.log", 256 * 1024)
+        if error or not data:
+            continue
+        if b"falling back to Xvfb -ac" in data or b"xauth not found" in data:
+            found.append(entry.name)
+    return found
+
+
+@check("screens", "xauth")
+def screens_xauth() -> Result:
+    exe = shutil.which("xauth")
+    fallbacks = read_xauth_fallback_spaces()
+    if not exe:
+        return WARN, "xauth not found on PATH; screens fall back to Xvfb -ac (unauthenticated, degraded)"
+    if fallbacks:
+        return WARN, (
+            f"xauth at {exe}, but screen(s) {', '.join(fallbacks)} fell back to "
+            "Xvfb -ac (see spaces/<n>/xvfb.log)"
+        )
+    return PASS, exe
+
+
+@check("screens", "spaces")
+def screens_spaces() -> Result:
+    state = screens_dir()
+    if state.is_symlink():
+        return WARN, f"refusing to read spaces.json through symlinked state dir {state}"
+    try:
+        state_st = state.lstat()
+    except FileNotFoundError:
+        return PASS, "no spaces.json yet (no active screens)"
+    except OSError as error:
+        return WARN, f"cannot inspect {state}: {error}"
+    if not stat.S_ISDIR(state_st.st_mode):
+        return WARN, f"{state} is not a directory"
+    if state_st.st_uid != os.getuid():
+        return WARN, f"refusing to read spaces.json: {state} owned by uid {state_st.st_uid}"
+    if stat.S_IMODE(state_st.st_mode) & 0o077:
+        return WARN, f"refusing to read spaces.json: {state} mode is broader than 0700"
+    path = state / "spaces.json"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return PASS, "no spaces.json yet (no active screens)"
+    except OSError as error:
+        return WARN, f"cannot inspect {path}: {error}"
+    raw, error = safe_read_regular(path, 1024 * 1024)
+    if error is not None or raw is None:
+        return WARN, f"{path}: {error}"
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        return WARN, f"{path} is not valid JSON: {error}"
+    if not isinstance(data, list):
+        return WARN, f"{path} should contain a JSON array"
+    bad = [i for i, entry in enumerate(data) if not isinstance(entry, dict)]
+    if bad:
+        return WARN, f"{path} has non-object entries at index {', '.join(map(str, bad))}"
+    if not data:
+        return PASS, "daemon has no active screens"
+    return PASS, f"{len(data)} active screen(s) in {path}"
+
+
+AGENT_SHELL = Path("/etc/codecontainer/agent-shell.sh")
+
+
+def agent_shell_hook_state() -> Result:
+    path = AGENT_SHELL
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return WARN, f"{path} not installed (shell BASH_ENV hook inactive)"
+    except OSError as error:
+        return WARN, f"cannot inspect {path}: {error}"
+    if stat.S_ISLNK(st.st_mode):
+        return WARN, f"{path} is a symlink (refusing an untrusted hook)"
+    if not stat.S_ISREG(st.st_mode):
+        return WARN, f"{path} is not a regular file"
+    # System hook in /etc is normally root-owned; allow the current uid too for
+    # dev/repo simulations, but reject any other owner.
+    if st.st_uid not in (0, os.getuid()):
+        return WARN, f"{path} is owned by uid {st.st_uid}, expected root or uid {os.getuid()}"
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as error:
+        return WARN, f"{path} is not readable: {error}"
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return WARN, f"{path} is not a regular file"
+        if fst.st_uid not in (0, os.getuid()):
+            return WARN, f"{path} is owned by uid {fst.st_uid}, expected root or uid {os.getuid()}"
+    finally:
+        os.close(fd)
+    return PASS, f"{path} (uid {st.st_uid}, mode {stat.S_IMODE(st.st_mode):04o})"
+
+
+@check("screens", "agent-shell")
+def screens_agent_shell() -> Result:
+    return agent_shell_hook_state()
+
+
+@check("screens", "bash-env")
+def screens_bash_env() -> Result:
+    expected = str(AGENT_SHELL)
+    hook_ok = agent_shell_hook_state()[0] == PASS
+    value = os.environ.get("BASH_ENV", "").strip()
+    if not value:
+        if hook_ok:
+            return WARN, f"BASH_ENV unset (expected {expected})"
+        return WARN, f"BASH_ENV unset and {expected} not installed/usable (dev shell or pre-rebuild image)"
+    resolved = os.path.realpath(os.path.expanduser(value))
+    if resolved == os.path.realpath(expected):
+        if not hook_ok:
+            return WARN, f"BASH_ENV={value} but {expected} is not usable"
+        return PASS, f"BASH_ENV={value}"
+    if not hook_ok and resolved.endswith("/agent-shell.sh"):
+        return WARN, f"BASH_ENV={value} (repo dev hook; image uses {expected})"
+    return WARN, f"BASH_ENV={value} does not point to {expected}"
+
+
+# ------------------------------------------------------- MCP registration
+
+
+def opencode_config_paths() -> List[Path]:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(os.path.expanduser(xdg)) if xdg else Path.home() / ".config"
+    return [base / "opencode" / "opencode.jsonc", base / "opencode" / "opencode.json"]
+
+
+@check("mcp", "opencode-desktop-mcp")
+def mcp_opencode_desktop() -> Result:
+    existing = [path for path in opencode_config_paths() if path.is_file()]
+    if not existing:
+        return WARN, "no OpenCode config found (entrypoint wires desktop-mcp on boot)"
+    problems: List[str] = []
+    for path in existing:
+        try:
+            text = path.read_text(errors="replace").lstrip("\ufeff")
+            data = json.loads(strip_jsonc(text))
+        except OSError as error:
+            problems.append(f"{path}: cannot read ({error})")
+            continue
+        except ValueError as error:
+            problems.append(f"{path}: invalid JSONC ({error})")
+            continue
+        if not isinstance(data, dict):
+            problems.append(f"{path}: top level is not an object")
+            continue
+        mcp = data.get("mcp")
+        if not isinstance(mcp, dict):
+            problems.append(f"{path}: mcp.servers.desktop not registered")
+            continue
+        servers = mcp.get("servers")
+        entry = servers.get("desktop") if isinstance(servers, dict) else None
+        if isinstance(entry, dict):
+            if entry.get("disabled") is True:
+                problems.append(f"{path}: mcp.servers.desktop is disabled")
+                continue
+            if entry.get("type") != "local":
+                problems.append(f"{path}: mcp.servers.desktop type is {entry.get('type')!r}, expected 'local'")
+                continue
+            command = entry.get("command")
+            if (
+                not isinstance(command, list)
+                or not command
+                or not all(isinstance(part, str) for part in command)
+            ):
+                problems.append(f"{path}: mcp.servers.desktop command is not a string array")
+                continue
+            if not any(os.path.basename(part) == "desktop-mcp" for part in command):
+                problems.append(f"{path}: mcp.servers.desktop command does not run desktop-mcp")
+                continue
+            return PASS, f"{path}: desktop -> {' '.join(command)}"
+        if isinstance(mcp.get("desktop"), dict):
+            problems.append(f"{path}: V1-style mcp.desktop found; V2 needs mcp.servers.desktop")
+            continue
+        problems.append(f"{path}: mcp.servers.desktop not registered")
+    return WARN, "; ".join(problems)
+
+
+# ------------------------------------------------------------------- browser
+
+
+@check("browser", "playwright-browsers")
+def browser_playwright_dir() -> Result:
+    root = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "/ms-playwright")
+    if not root.is_dir():
+        return FAIL, f"Playwright browsers directory not found at {root}"
+    chromium_dirs = sorted(p for p in root.glob("chromium-*") if p.is_dir())
+    firefox_dirs = sorted(p for p in root.glob("firefox-*") if p.is_dir())
+    if not chromium_dirs:
+        return FAIL, f"no chromium-* build under {root}"
+    usable = []
+    for build in chromium_dirs:
+        exes = [p for p in build.glob("chrome-linux*/chrome") if p.is_file() and os.access(p, os.X_OK)]
+        if exes:
+            usable.append((build.name, exes[0]))
+    if not usable:
+        return FAIL, f"no executable Chromium found under {', '.join(p.name for p in chromium_dirs)}"
+    found = [name for name, _ in usable] + [p.name for p in firefox_dirs]
+    return PASS, f"{', '.join(found)} under {root}"
+
+
+@check("browser", "chromium-wrapper")
+def browser_chromium_wrapper() -> Result:
+    expected = Path("/usr/local/bin/chromium")
+    if expected.is_file() and os.access(expected, os.X_OK):
+        resolved = shutil.which("chromium") or str(expected)
+        extra = f" (PATH resolves to {resolved})" if resolved != str(expected) else ""
+        return PASS, f"{expected} executable{extra}"
+    found = shutil.which("chromium")
+    if found:
+        return WARN, f"expected wrapper at {expected}; found {found}"
+    return FAIL, f"{expected} missing and no chromium on PATH"
+
+
+@check("browser", "playwright-cli")
+def browser_playwright_version() -> Result:
+    exe = shutil.which("playwright")
+    if not exe:
+        return WARN, "playwright CLI not on PATH"
+    rc, out, err = run([exe, "--version"])
+    if rc != 0:
+        return WARN, f"playwright --version failed: {first_line(err) or f'exit {rc}'}"
+    return PASS, first_line(out) or exe
+
+
+@check("browser", "setpriv")
+def browser_setpriv() -> Result:
+    exe = shutil.which("setpriv")
+    if not exe:
+        return FAIL, "setpriv not found (chromium wrapper and desktop-mcp open_url need it)"
+    return PASS, exe
+
+
+@check("browser", "browser-user")
+def browser_user() -> Result:
+    try:
+        account = pwd.getpwnam("browser")
+    except KeyError:
+        return FAIL, (
+            "user 'browser' not found (needed for the legacy /usr/local/bin/chromium "
+            "wrapper; per-session screen browsers use distinct per-space numeric uids)"
+        )
+    if account.pw_uid == 0:
+        return FAIL, (
+            "user 'browser' has uid 0 (the legacy chromium wrapper needs an "
+            "unprivileged account; per-session screen browsers use distinct "
+            "per-space numeric uids)"
+        )
+    return PASS, (
+        f"browser uid {account.pw_uid} gid {account.pw_gid} "
+        "(legacy chromium wrapper; screen browsers use per-space numeric uids)"
+    )
+
+
+def busy_managed_uids(lo: int, hi: int) -> set:
+    """Uids in [lo, hi] currently owning a process (read-only /proc scan)."""
+    busy = set()
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return busy
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/status", "r", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("Uid:"):
+                        values = [int(x) for x in line.split()[1:5]]
+                        busy.update(uid for uid in values if lo <= uid <= hi)
+                        break
+        except (OSError, ValueError, IndexError):
+            try:
+                uid = os.stat(f"/proc/{name}").st_uid
+                if lo <= uid <= hi:
+                    busy.add(uid)
+            except OSError:
+                pass
+    return busy
+
+
+@check("browser", "browser-uid-range")
+def browser_uid_range() -> Result:
+    raw = os.environ.get("CODECONTAINER_BROWSER_UID_BASE", "").strip()
+    if raw:
+        try:
+            base = int(raw)
+        except ValueError:
+            return WARN, (
+                f"CODECONTAINER_BROWSER_UID_BASE={raw!r} is not an integer; "
+                "screens fall back to 30000"
+            )
+        if not 1000 <= base <= 2_000_000_000 - 4096:
+            return WARN, (
+                f"CODECONTAINER_BROWSER_UID_BASE={base} is outside 1000.."
+                f"{2_000_000_000 - 4096}; screens fall back to 30000"
+            )
+    else:
+        base = 30000
+    span = 160  # screens uses max(64, 4 * 40); allocator uses base+1 .. base+159
+    lo, hi = base + 1, base + span - 1
+    taken_uids = {account.pw_uid for account in pwd.getpwall()}
+    taken_gids = {account.gr_gid for account in grp.getgrall()}
+    busy = busy_managed_uids(lo, hi)
+    free = 0
+    conflicts = 0
+    for uid in range(lo, hi + 1):
+        if uid in taken_uids or uid in taken_gids or uid in busy:
+            conflicts += 1
+            continue
+        free += 1
+    source = f"CODECONTAINER_BROWSER_UID_BASE={raw}" if raw else "default 30000"
+    if free == 0:
+        return WARN, (
+            f"no free per-space browser uid/gid slots in {base}..{base + span - 1} "
+            f"({source}; {conflicts} conflict(s)); set CODECONTAINER_BROWSER_UID_BASE "
+            "to another valid range"
+        )
+    return PASS, (
+        f"{free} free slot(s) in {base}..{base + span - 1} "
+        f"({source}; {conflicts} skip(s) for account/process conflicts)"
+    )
+
+
+# ------------------------------------------------------------- media / VMAF
+
+
+def ffmpeg_vmaf_path() -> Optional[str]:
+    expected = Path("/usr/local/bin/ffmpeg-vmaf")
+    if expected.is_file():
+        return str(expected)
+    return shutil.which("ffmpeg-vmaf")
+
+
+@check("media", "ffmpeg-vmaf")
+def media_ffmpeg_vmaf() -> Result:
+    path = ffmpeg_vmaf_path()
+    if not path:
+        return FAIL, "ffmpeg-vmaf not found (expected /usr/local/bin/ffmpeg-vmaf)"
+    if not os.access(path, os.X_OK):
+        return FAIL, f"{path} is not executable"
+    return PASS, path
+
+
+@check("media", "vmaf-model")
+def media_vmaf_model() -> Result:
+    path = Path("/usr/local/share/vmaf/vmaf_v0.6.1.json")
+    if not path.is_file():
+        return FAIL, f"VMAF model not found at {path}"
+    try:
+        size = path.stat().st_size
+    except OSError as error:
+        return FAIL, f"cannot stat {path}: {error}"
+    if size <= 0:
+        return FAIL, f"{path} is empty"
+    return PASS, f"{path} ({size} bytes)"
+
+
+@check("media", "ffmpeg-encoders")
+def media_ffmpeg_encoders() -> Result:
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        return WARN, "ffmpeg not on PATH"
+    rc, out, err = run([exe, "-hide_banner", "-encoders"])
+    if rc != 0:
+        return WARN, f"cannot list ffmpeg encoders: {first_line(err) or f'exit {rc}'}"
+    encoders = set(re.findall(r"^\s*[A-Z.]{6}\s+(\S+)", out, re.M))
+    if "libsvtav1" not in encoders and "svtav1" not in encoders:
+        return WARN, "libsvtav1 (SVT-AV1) encoder not listed by ffmpeg"
+    extra = [name for name in ("libx265", "libaom-av1", "h264_vaapi") if name in encoders]
+    detail = "libsvtav1 available" + (f"; also {', '.join(extra)}" if extra else "")
+    return PASS, detail
+
+
+@check("media", "vmaf-filter")
+def media_vmaf_filter() -> Result:
+    path = ffmpeg_vmaf_path()
+    if not path or not os.access(path, os.X_OK):
+        return FAIL, "ffmpeg-vmaf not available"
+    rc, out, err = run([path, "-hide_banner", "-filters"])
+    if rc != 0:
+        return FAIL, f"cannot list ffmpeg-vmaf filters: {first_line(err) or f'exit {rc}'}"
+    if "libvmaf" not in out:
+        return FAIL, "libvmaf filter missing from ffmpeg-vmaf"
+    return PASS, "libvmaf filter available"
+
+
+# ----------------------------------------------------------------------- GPU
+
+
+@check("gpu", "dev-dri")
+def gpu_dev_dri() -> Result:
+    dri = Path("/dev/dri")
+    if not dri.is_dir():
+        return WARN, "/dev/dri not present (no GPU passed through; software rendering only)"
+    try:
+        devices = sorted(dri.iterdir(), key=lambda p: p.name)
+    except OSError as error:
+        return WARN, f"cannot list {dri}: {error}"
+    names = [p.name for p in devices if p.name.startswith(("card", "renderD"))]
+    if not names:
+        return WARN, "/dev/dri has no card/render devices"
+    accessible = [
+        p.name
+        for p in devices
+        if p.name.startswith(("card", "renderD")) and os.access(p, os.R_OK | os.W_OK)
+    ]
+    if not accessible:
+        return WARN, f"{', '.join(names)} present under /dev/dri but not readable/writable"
+    return PASS, f"{', '.join(accessible)} accessible under /dev/dri"
+
+
+# ------------------------------------------------------------------- buildah
+
+
+@check("buildah", "version")
+def buildah_version() -> Result:
+    exe = shutil.which("buildah")
+    if not exe:
+        return FAIL, "buildah not on PATH"
+    rc, out, err = run([exe, "--version"])
+    if rc != 0:
+        return FAIL, f"buildah --version failed: {first_line(err) or f'exit {rc}'}"
+    return PASS, first_line(out) or exe
+
+
+@check("buildah", "storage-conf")
+def buildah_storage_conf() -> Result:
+    path = Path("/etc/containers/storage.conf")
+    if not path.is_file():
+        return FAIL, f"{path} missing"
+    try:
+        text = path.read_text(errors="replace")
+    except OSError as error:
+        return FAIL, f"{path} not readable: {error}"
+    match = re.search(r'^\s*driver\s*=\s*"?([A-Za-z0-9_-]+)"?', text, re.M)
+    if not match:
+        return WARN, f"{path} readable but no storage driver configured"
+    return PASS, f"driver={match.group(1)} ({path})"
+
+
+@check("buildah", "seccomp")
+def buildah_seccomp() -> Result:
+    text = read_text(Path("/proc/self/status"))
+    match = re.search(r"^Seccomp:\s*(\d+)", text, re.M)
+    isolation = os.environ.get("BUILDAH_ISOLATION", "")
+    suffix = f" (BUILDAH_ISOLATION={isolation})" if isolation else ""
+    if not match:
+        return WARN, f"cannot read Seccomp state from /proc/self/status{suffix}"
+    value = match.group(1)
+    if value == "0":
+        return PASS, f"seccomp disabled (unconfined){suffix}"
+    if value == "2":
+        return WARN, f"seccomp filter active; buildah needs security_opt: seccomp=unconfined{suffix}"
+    return WARN, f"Seccomp={value}{suffix}"
+
+
+# ----------------------------------------------------------------------- SSH
+
+
+@check("ssh", "sshd")
+def ssh_sshd() -> Result:
+    found = shutil.which("sshd")
+    if not found:
+        candidate = Path("/usr/sbin/sshd")
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            found = str(candidate)
+    if not found:
+        return FAIL, "sshd not found"
+    if not os.access(found, os.X_OK):
+        return FAIL, f"{found} is not executable"
+    return PASS, found
+
+
+@check("ssh", "authorized-keys")
+def ssh_authorized_keys() -> Result:
+    path = Path("/root/.ssh/authorized_keys")
+    if not path.is_file():
+        return WARN, f"{path} absent (sshd stays off until a key is supplied in /secrets/authorized_keys)"
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError as error:
+        return WARN, f"cannot read {path}: {error}"
+    keys = [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
+    if not keys:
+        return WARN, f"{path} is empty (sshd will not start)"
+    return PASS, f"{len(keys)} key(s) in {path}"
+
+
+# ----------------------------------------------------------------- resources
+
+
+def disk_result(path: str) -> Result:
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError as error:
+        return WARN, f"cannot stat {path}: {error}"
+    free = usage.free
+    detail = f"{gib(free):.1f} GiB free of {gib(usage.total):.1f} GiB ({usage.used / usage.total * 100:.0f}% used)" if usage.total else "unknown size"
+    if free < 1 * 1024**3:
+        return FAIL, detail
+    if free < 10 * 1024**3:
+        return WARN, detail
+    return PASS, detail
+
+
+@check("resources", "disk-root")
+def resources_disk_root() -> Result:
+    return disk_result("/")
+
+
+@check("resources", "disk-tmp")
+def resources_disk_tmp() -> Result:
+    return disk_result("/tmp")
+
+
+@check("resources", "memory")
+def resources_memory() -> Result:
+    text = read_text(Path("/proc/meminfo"))
+    values: Dict[str, int] = {}
+    for key in ("MemTotal", "MemAvailable", "MemFree", "SwapTotal"):
+        match = re.search(rf"^{key}:\s*(\d+)", text, re.M)
+        if match:
+            values[key] = int(match.group(1)) * 1024
+    total = values.get("MemTotal")
+    if not total:
+        return WARN, "cannot read memory information from /proc/meminfo"
+    available = values.get("MemAvailable", values.get("MemFree", 0))
+    detail = f"{gib(total):.1f} GiB RAM, {gib(available):.1f} GiB available"
+    if values.get("SwapTotal"):
+        detail += f", {gib(values['SwapTotal']):.1f} GiB swap"
+    return PASS, detail
+
+
+@check("resources", "cpus")
+def resources_cpus() -> Result:
+    count = os.cpu_count()
+    if not count:
+        return WARN, "unknown CPU count"
+    return PASS, f"{count} CPUs"
+
+
+# --------------------------------------------------------------- environment
+
+
+@check("env", "GH_TOKEN")
+def env_gh_token() -> Result:
+    if os.environ.get("GH_TOKEN", "").strip():
+        return PASS, "set"
+    return WARN, "unset (gh and git push over HTTPS will fail)"
+
+
+@check("env", "locale")
+def env_locale() -> Result:
+    value = ""
+    for key in ("LC_ALL", "LC_CTYPE", "LANG"):
+        candidate = os.environ.get(key, "").strip()
+        if candidate:
+            value = candidate
+            break
+    if not value:
+        return WARN, "LANG/LC_ALL unset (no UTF-8 locale)"
+    normalized = value.lower().replace("_", "-")
+    if "utf-8" in normalized or "utf8" in normalized:
+        return PASS, value
+    return WARN, f"{value} is not a UTF-8 locale"
+
+
+@check("env", "TZ")
+def env_tz() -> Result:
+    tz = os.environ.get("TZ", "").strip()
+    if tz:
+        return PASS, f"TZ={tz}"
+    return PASS, "unset (UTC default)"
+
+
+@check("env", "git-identity")
+def env_git_identity() -> Result:
+    exe = shutil.which("git")
+    if not exe:
+        return WARN, "git not on PATH"
+    rc_name, name, _ = run([exe, "config", "--get", "user.name"], timeout=5)
+    rc_email, email, _ = run([exe, "config", "--get", "user.email"], timeout=5)
+    name_value = name.strip() if rc_name == 0 else ""
+    email_value = email.strip() if rc_email == 0 else ""
+    if name_value and email_value:
+        return PASS, f"{name_value} <{email_value}>"
+    missing = []
+    if not name_value:
+        missing.append("user.name")
+    if not email_value:
+        missing.append("user.email")
+    return WARN, "git " + " and ".join(missing) + " not configured"
+
+
+# ------------------------------------------------------------------- runner
+
+
+def render_human(checks: List[dict]) -> str:
+    groups: List[str] = []
+    for entry in checks:
+        if entry["group"] not in groups:
+            groups.append(entry["group"])
+    width = max((len(entry["name"]) for entry in checks), default=0)
+    lines = ["CodeContainer doctor", ""]
+    for group in groups:
+        lines.append(f"[{group}]")
+        for entry in checks:
+            if entry["group"] != group:
+                continue
+            detail = f"  {entry['detail']}" if entry["detail"] else ""
+            lines.append(f"  {entry['status']:<4}  {entry['name']:<{width}}{detail}")
+        lines.append("")
+    passed = sum(1 for c in checks if c["status"] == PASS)
+    warnings = sum(1 for c in checks if c["status"] == WARN)
+    failed = sum(1 for c in checks if c["status"] == FAIL)
+    lines.append(f"Summary: {passed} passed, {warnings} warnings, {failed} failed")
+    return "\n".join(lines)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="doctor",
+        description="Read-only self-check for CodeContainer. Prints grouped "
+        "PASS/WARN/FAIL checks; exits 1 only if any check FAILs.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print machine-readable JSON (checks and summary)",
+    )
+    args = parser.parse_args(argv)
+
+    results: List[dict] = []
+    for group, name, fn in CHECKS:
+        try:
+            status, detail = fn()
+        except Exception as error:  # one broken check must not hide the others
+            status, detail = FAIL, f"check crashed: {error}"
+        results.append(
+            {"group": group, "name": name, "status": status, "detail": str(detail)}
+        )
+
+    passed = sum(1 for entry in results if entry["status"] == PASS)
+    warnings = sum(1 for entry in results if entry["status"] == WARN)
+    failed = sum(1 for entry in results if entry["status"] == FAIL)
+    summary = {
+        "passed": passed,
+        "warnings": warnings,
+        "failed": failed,
+        "total": len(results),
+    }
+
+    if args.json:
+        print(json.dumps({"checks": results, "summary": summary}, indent=2))
+    else:
+        print(render_human(results))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

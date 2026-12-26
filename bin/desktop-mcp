@@ -1,0 +1,1454 @@
+#!/usr/bin/env python3
+"""Desktop MCP server: lets an agent see and drive its private screen.
+
+Adapted from pingdotgg/t3os (MIT) /usr/local/lib/t3os/desktop_mcp.py. Each
+agent session gets a private screen (a `screens` space) on its first GUI tool
+call. This process holds one connection per agent session to the screens daemon, and
+the daemon destroys a space when that connection closes, even if this process
+is killed. The space is tagged with the session key so the session's shells can
+pick up its DISPLAY/XAUTHORITY (see bin/agent-shell.sh). screen_info returns
+the exact `export DISPLAY=:N` line and, when Xauth is active, also the exact
+`export XAUTHORITY=...` line; commands need both when Xauth is active (use both
+export lines, or `DISPLAY=:N XAUTHORITY=... app`). If Xauth falls back to `-ac`,
+no XAUTHORITY line is returned and DISPLAY alone is enough. The noVNC URL
+includes the per-space VNC password for a person to watch.
+
+Idle session screens are closed by a background reaper after
+CODECONTAINER_SCREEN_TTL seconds (default 1800 = 30 minutes; 0 disables), when
+neither MCP tools are active nor an established VNC/noVNC viewer connection
+exists. A long-running GUI app with no viewer or tool calls can still be reaped
+after TTL. This MCP process hard-caps live sessions at
+CODECONTAINER_MAX_SCREENS (default 32), LRU-evicting the oldest idle session
+first.
+
+Key discovery was verified against @opencode/cli 2.2.0 (the bundled
+opencode.exe):
+  * OpenCode spawns local stdio MCP servers from the shared server process with
+    spawn(command, args, { cwd, env: merged, extendEnv: true }). OPENCODE_SESSION_ID
+    is set only on shell tool calls (AGENT=1, OPENCODE=1, AI_AGENT=opencode,
+    OPENCODE_SESSION_ID=sessionID), NOT on the MCP server process itself.
+  * One MCP server process is shared across OpenCode sessions, but every
+    tools/call carries params._meta["ai.opencode/sessionID"] (OpenCode's
+    callTool sets that metadata).
+So we route each tool call to a per-session ScreenSession using that metadata
+(CODECONTAINER_SESSION_KEY / host env keys still override), with a per-process
+fallback key mcp-<hex>. Sanitisation is injective (valid keys pass through;
+invalid IDs are SHA-256 mapped to x-<48 hex>).
+
+Standard library only. Transport: one JSON-RPC 2.0 message per line on
+stdin/stdout (T3OS/MCP stdio framing, not LSP Content-Length framing).
+"""
+
+import base64
+import glob
+import hashlib
+import inspect
+import json
+import os
+import re
+import select
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from urllib.parse import urlsplit
+
+STATES = os.path.abspath(
+    os.path.expanduser(os.environ.get("CODECONTAINER_SCREENS_DIR") or "/tmp/codecontainer-screens")
+)
+SOCK_PATH = os.path.join(STATES, "ctl.sock")
+BUTTONS = {"left": "1", "middle": "2", "right": "3"}
+SCROLL = {"up": "4", "down": "5", "left": "6", "right": "7"}
+KEYS_WAIT = 0.2  # seconds an app needs to read its keys before/after a keymap change
+KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SOCKET_TIMEOUT = 60.0  # comfortably longer than worst-case space startup (~30s)
+AUTOSTART_TIMEOUT = 100.0
+CHROME = [
+    "--force-dark-mode",
+    "--ozone-platform=x11",
+    "--password-store=basic",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-dev-shm-usage",
+]
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return max(0.0, value)
+
+
+def _env_int_min1(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= 1 else default
+
+
+SCREEN_TTL = _env_float("CODECONTAINER_SCREEN_TTL", 1800.0)
+MAX_SCREENS = _env_int_min1("CODECONTAINER_MAX_SCREENS", 32)
+REAPER_INTERVAL = (
+    30.0 if SCREEN_TTL <= 0 else min(30.0, max(0.1, SCREEN_TTL / 2.0))
+)
+
+
+def ttl_phrase() -> str:
+    if SCREEN_TTL <= 0:
+        return "idle cleanup disabled"
+    if (
+        SCREEN_TTL >= 60
+        and abs(SCREEN_TTL / 60.0 - round(SCREEN_TTL / 60.0)) < 0.01
+    ):
+        minutes = int(round(SCREEN_TTL / 60.0))
+        return f"{minutes} minute" if minutes == 1 else f"{minutes} minutes"
+    if SCREEN_TTL == 1:
+        return "1 second"
+    return f"{SCREEN_TTL:g} seconds"
+
+
+def screens_lifecycle_text() -> str:
+    if SCREEN_TTL <= 0:
+        idle = (
+            "Screens stay open until the MCP process exits, LRU eviction, "
+            "manual stop, or daemon stop (idle expiry is disabled)."
+        )
+    else:
+        idle = (
+            f"Idle expiry ({ttl_phrase()}) is measured from MCP tool activity and "
+            "established VNC/noVNC viewer connections. A long-running GUI app with "
+            f"no viewer or tool calls can still be reaped after {ttl_phrase()} of "
+            "inactivity; call screen_info or set CODECONTAINER_SCREEN_TTL=0 to keep "
+            "it. The next tool call creates a fresh screen."
+        )
+    cap = (
+        f"This MCP process keeps at most {MAX_SCREENS} session screens; when the "
+        "cap is exceeded the oldest idle session's screen is closed first."
+    )
+    return f"{idle} {cap}"
+
+
+SCREENS = f"""You get a private screen for this session. The desktop tools show it and
+control it. It starts at your first desktop tool call. Call screen_info before
+you start a GUI app from the shell and wait for its reply. screen_info returns
+the exact `export DISPLAY=:N` line and, when Xauth is active, also the
+`export XAUTHORITY=...` line; commands need both when Xauth is active (use both
+export lines, or prefix commands with `DISPLAY=:N XAUTHORITY=... app`). If Xauth
+falls back to `-ac`, no XAUTHORITY line is returned and DISPLAY alone is enough.
+Shells start headless by default; for headless tests you do not need a screen
+(use headless Chrome/Playwright for those). For a visible GUI app, check
+`echo "$DISPLAY"` in the next shell; if it differs, run the export lines from
+screen_info. To keep a GUI app open after its shell command ends, start it with
+`setsid -f` or the launch tool. People can watch or take over the screen at the
+noVNC URL from screen_info. {screens_lifecycle_text()}"""
+
+USAGE = f"""desktop-mcp - stdio MCP server for per-session private screens
+
+Reads newline-delimited JSON-RPC 2.0 MCP messages on stdin and writes replies
+on stdout. Exposes tools:
+  screen_info, screenshot, click, move, drag, type_text, key, scroll,
+  windows, open_url, launch, wait
+
+Starts/uses the screens daemon (bin/screens) automatically. State lives in
+/tmp/codecontainer-screens (override with CODECONTAINER_SCREENS_DIR). Session
+key is CODECONTAINER_SESSION_KEY, else OpenCode's per-tool
+_meta["ai.opencode/sessionID"], else host env ids
+(OPENCODE_SESSION_ID / CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID / T3_THREAD_ID),
+else a per-process key mcp-<hex>. screen_info returns the exact
+`export DISPLAY=:N` line and, when Xauth is active, also the
+`export XAUTHORITY=...` line; commands need both when Xauth is active (or
+`DISPLAY=:N XAUTHORITY=... app`). If Xauth falls back to `-ac`, no XAUTHORITY
+line is returned. {screens_lifecycle_text()}
+
+Idle TTL: CODECONTAINER_SCREEN_TTL seconds (default 1800, 0 disables).
+Session cap: CODECONTAINER_MAX_SCREENS (default 32).
+open_url runs Chromium as the space's unique unprivileged numeric uid/gid
+(0700 profile/home/config/cache dirs, 0600 Xauthority copy in a root-owned 0711
+token dir) in a minimal env (CODECONTAINER_CHROME_BIN overrides the binary;
+CODECONTAINER_CHROME_NO_SANDBOX=1 is the only way to pass --no-sandbox).
+"""
+
+
+def sanitize_key(raw) -> str:
+    """Injective key mapping: valid keys pass through, anything else becomes a
+    bounded SHA-256-derived key (no collisions from stripping characters)."""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    if KEY_RE.fullmatch(raw):
+        return raw
+    return "x-" + hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:48]
+
+
+def detect_env_key() -> str:
+    def valid(var: str) -> str:
+        value = os.environ.get(var, "")
+        return value if KEY_RE.fullmatch(value) else ""
+
+    key = valid("CODECONTAINER_SESSION_KEY")
+    if key:
+        return key
+    agent = os.environ.get("CODECONTAINER_AGENT", "")
+    if agent == "claude":
+        key = valid("CLAUDE_CODE_SESSION_ID")
+        if key:
+            return key
+    elif agent == "codex":
+        key = valid("CODEX_THREAD_ID")
+        if key:
+            return key
+    for var in (
+        "OPENCODE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "T3_THREAD_ID",
+    ):
+        key = valid(var)
+        if key:
+            return key
+    return ""
+
+
+ENV_KEY = detect_env_key()
+FALLBACK_KEY = f"mcp-{uuid.uuid4().hex[:16]}"
+
+
+class Image:
+    """A PNG tool result."""
+
+
+class ScreenSession:
+    """One agent session's state: one daemon connection/space and its locks."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.space: dict = {}
+        self.lock = threading.Lock()
+        self.mouse_lock = threading.Lock()
+        self.type_lock = threading.Lock()
+        self.notices: list[str] = []
+        self.active = 0
+        self.last_used = time.monotonic()
+        self.closed = False
+
+
+sessions: dict[str, ScreenSession] = {}
+pending_notices: dict[str, str] = {}
+sessions_lock = threading.Lock()
+_reaper_lock = threading.Lock()
+_reaper_started = False
+_tls = threading.local()
+
+
+def select_key(params: dict) -> str:
+    if ENV_KEY:
+        return ENV_KEY
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    raw = ""
+    if isinstance(meta, dict):
+        for name in (
+            "ai.opencode/sessionID",
+            "threadId",
+            "sessionId",
+            "sessionID",
+            "session_id",
+        ):
+            value = meta.get(name)
+            if isinstance(value, str) and value:
+                raw = value
+                break
+    return sanitize_key(raw) or FALLBACK_KEY
+
+
+def close_session(sess: ScreenSession) -> None:
+    """Close a removed/evicted session's daemon connection (daemon destroys
+    its screen) and drop its notices. Caller has already removed it from dict."""
+    sess.closed = True
+    sess.notices.clear()
+    try:
+        drop(sess)
+    except Exception:
+        pass
+
+
+def _new_session_locked(key: str, to_close: list[ScreenSession]) -> ScreenSession:
+    if len(sessions) >= MAX_SCREENS:
+        idle = [
+            (sess.last_used, sess_key, sess)
+            for sess_key, sess in sessions.items()
+            if sess.active == 0 and not sess.closed
+        ]
+        if not idle:
+            raise RuntimeError(
+                f"screen limit reached ({MAX_SCREENS} active session screens); "
+                "wait for a screen to become idle or close sessions"
+            )
+        idle.sort(key=lambda item: item[0])
+        _, evict_key, evict_sess = idle[0]
+        del sessions[evict_key]
+        evict_sess.closed = True
+        evict_sess.notices.clear()
+        pending_notices[evict_key] = (
+            f"Your previous screen was closed because this MCP process keeps at "
+            f"most {MAX_SCREENS} session screens; you now have a new empty screen."
+        )
+        if len(pending_notices) > 128:
+            pending_notices.pop(next(iter(pending_notices)), None)
+        to_close.append(evict_sess)
+    sess = ScreenSession(key)
+    notice = pending_notices.pop(key, None)
+    if notice:
+        sess.notices.append(notice)
+    sessions[key] = sess
+    return sess
+
+
+def acquire_session(params: dict) -> ScreenSession:
+    key = select_key(params)
+    to_close: list[ScreenSession] = []
+    with sessions_lock:
+        sess = sessions.get(key)
+        if sess is None:
+            sess = _new_session_locked(key, to_close)
+        sess.active += 1
+        sess.last_used = time.monotonic()
+    for old in to_close:
+        close_session(old)
+    return sess
+
+
+def release_session(sess: ScreenSession) -> None:
+    with sessions_lock:
+        if sess.active > 0:
+            sess.active -= 1
+        sess.last_used = time.monotonic()
+
+
+def current_session() -> ScreenSession:
+    sess = getattr(_tls, "session", None)
+    if sess is not None:
+        return sess
+    key = ENV_KEY or FALLBACK_KEY
+    to_close: list[ScreenSession] = []
+    with sessions_lock:
+        sess = sessions.get(key)
+        if sess is None:
+            sess = _new_session_locked(key, to_close)
+        sess.last_used = time.monotonic()
+    for old in to_close:
+        close_session(old)
+    return sess
+
+
+def _established_local_ports() -> set[int]:
+    """Local ports with an ESTABLISHED TCP connection (state 01), from
+    /proc/net/tcp + tcp6. Used to keep screens with active VNC/noVNC viewers
+    alive during TTL sweeps."""
+    ports: set[int] = set()
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, "r", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for line in lines[1:]:
+            fields = line.split()
+            if len(fields) < 4 or fields[3] != "01":
+                continue
+            try:
+                _, port_hex = fields[1].rsplit(":", 1)
+                port = int(port_hex, 16)
+            except (ValueError, IndexError):
+                continue
+            if port > 0:
+                ports.add(port)
+    return ports
+
+
+def _reap_idle_once(now: float | None = None) -> int:
+    if SCREEN_TTL <= 0:
+        return 0
+    now = time.monotonic() if now is None else now
+    open_ports = _established_local_ports()
+    expired: list[ScreenSession] = []
+    with sessions_lock:
+        for key, sess in list(sessions.items()):
+            if sess.closed or sess.active != 0:
+                continue
+            space = sess.space
+            vnc_port = space.get("vnc_port")
+            web_port = space.get("web_port")
+            if (
+                isinstance(vnc_port, int) and vnc_port in open_ports
+            ) or (
+                isinstance(web_port, int) and web_port in open_ports
+            ):
+                # An active viewer connection refreshes the idle timer.
+                sess.last_used = now
+                continue
+            if now - sess.last_used >= SCREEN_TTL:
+                del sessions[key]
+                sess.closed = True
+                sess.notices.clear()
+                pending_notices[key] = (
+                    f"Your previous screen was closed after {ttl_phrase()} of "
+                    "inactivity; you now have a new empty screen."
+                )
+                if len(pending_notices) > 128:
+                    pending_notices.pop(next(iter(pending_notices)), None)
+                expired.append(sess)
+    for sess in expired:
+        close_session(sess)
+    return len(expired)
+
+
+def _reaper_loop() -> None:
+    while True:
+        time.sleep(REAPER_INTERVAL)
+        try:
+            _reap_idle_once()
+        except Exception:
+            pass
+
+
+def start_reaper() -> None:
+    global _reaper_started
+    if SCREEN_TTL <= 0:
+        return
+    with _reaper_lock:
+        if _reaper_started:
+            return
+        _reaper_started = True
+        threading.Thread(
+            target=_reaper_loop, name="screen-reaper", daemon=True
+        ).start()
+
+
+# ------------------------------------------------------------------ daemon connection
+
+
+def state_dir_trusted() -> bool:
+    """False if the state dir does not exist yet; raises if it is unsafe."""
+    try:
+        st = os.lstat(STATES)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise RuntimeError(
+            f"{STATES} does not belong to this user. Remove it (rm -rf {STATES}), "
+            "then run: screens daemon"
+        )
+    return True
+
+
+def find_screens_cli() -> str | None:
+    here = os.path.dirname(os.path.realpath(__file__))
+    sibling = os.path.join(here, "screens")
+    if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+        return sibling
+    return shutil.which("screens")
+
+
+def autostart_daemon() -> bool:
+    cli = find_screens_cli()
+    if not cli:
+        return False
+    try:
+        out = subprocess.run(
+            [cli, "list", "--json"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=AUTOSTART_TIMEOUT,
+            env={**os.environ, "CODECONTAINER_SCREENS_DIR": STATES},
+        )
+        return out.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def open_socket() -> socket.socket:
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.settimeout(SOCKET_TIMEOUT)
+    try:
+        conn.connect(SOCK_PATH)
+    except OSError:
+        conn.close()
+        raise
+    return conn
+
+
+def connect_daemon() -> socket.socket:
+    """Connect to the daemon, auto-starting it via the CLI if needed."""
+    state_dir_trusted()  # raises if the existing dir is owned by someone else
+    try:
+        return open_socket()
+    except OSError as error:
+        if not autostart_daemon():
+            raise RuntimeError(
+                f"the screen service does not answer ({error}). Start it with "
+                "`screens daemon` (or `screens list`) and try again."
+            ) from None
+        state_dir_trusted()
+        try:
+            return open_socket()
+        except OSError as error2:
+            raise RuntimeError(
+                f"the screen service does not answer ({error2}). Start it with "
+                "`screens daemon` and try again."
+            ) from None
+
+
+def daemon(sess: ScreenSession, msg: dict, retry: bool = True) -> dict:
+    """Send one request on this session's daemon connection. Opens it and
+    creates the space on first use. Call with sess.lock held."""
+    if "conn" not in sess.space:
+        conn = connect_daemon()
+        sess.space["conn"] = conn
+        sess.space["io"] = conn.makefile("rw")
+    try:
+        sess.space["io"].write(json.dumps(msg) + "\n")
+        sess.space["io"].flush()
+        line = sess.space["io"].readline()
+        if not line:
+            raise ConnectionError("the screens daemon closed the connection")
+    except (OSError, ValueError, ConnectionError) as error:
+        drop(sess)
+        if msg.get("op") != "create" or not retry:
+            if msg.get("op") == "create":
+                raise RuntimeError(
+                    f"could not create a screen ({error}). The screens daemon may be "
+                    "down or restarting; try again."
+                ) from None
+            raise RuntimeError(
+                "this session has no screen now. The screens daemon restarted and "
+                "removed it. Call screen_info for a new screen."
+            ) from None
+        return daemon(sess, msg, retry=False)
+    try:
+        reply = json.loads(line)
+    except ValueError:
+        drop(sess)
+        raise RuntimeError("the screens daemon sent an invalid reply") from None
+    if not isinstance(reply, dict):
+        drop(sess)
+        raise RuntimeError("the screens daemon sent an invalid reply")
+    if "error" in reply:
+        raise RuntimeError(reply["error"])
+    return reply
+
+
+def drop(sess: ScreenSession) -> None:
+    """Forget this session's screen and close its daemon connection."""
+    if "conn" in sess.space:
+        try:
+            sess.space["io"].close()
+        except Exception:
+            pass
+        try:
+            sess.space["conn"].close()
+        except Exception:
+            pass
+    sess.space.clear()
+
+
+def owned(sess: ScreenSession) -> bool:
+    """Whether the daemon still holds this session's connection and space."""
+    try:
+        conn = sess.space["conn"]
+        readable, _, _ = select.select([conn], [], [], 0)
+        if not readable:
+            return True  # open, nothing to read
+        try:
+            return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b""
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+    except (OSError, ValueError):
+        return False
+
+
+def answers(path: str) -> bool:
+    """Whether a server listens on this Unix socket (a killed X server leaves the file)."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(2)
+        try:
+            probe.connect(path)
+        except OSError:
+            return False
+    return True
+
+
+def proc_comm(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/comm", "r", errors="replace") as f:
+            return f.read().strip() or "Agent"
+    except OSError:
+        return "Agent"
+
+
+def ensure_space_locked(sess: ScreenSession) -> dict:
+    """Create/recreate this session's space. Call with sess.lock held."""
+    old = sess.space.get("display")
+    if old and (not owned(sess) or not answers(f"/tmp/.X11-unix/X{100 + sess.space['n']}")):
+        drop(sess)
+    if "display" not in sess.space:
+        agent = proc_comm(os.getppid())
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            cwd = "/"
+        label = f"{agent.capitalize()} · {os.path.basename(cwd) or '/'}"
+        sess.space.update(
+            daemon(
+                sess,
+                {
+                    "op": "create",
+                    "key": sess.key,
+                    "label": label,
+                    "cwd": cwd,
+                },
+            )
+        )
+        if old:
+            sess.notices.append(
+                f"Your old screen is gone. You now have a new empty screen, "
+                f"DISPLAY={sess.space['display']}. Call screen_info for its export "
+                "lines (XAUTHORITY when Xauth is active) and start your apps again."
+            )
+    return sess.space
+
+
+def display() -> str:
+    """This session's display. Creates its space on first use."""
+    sess = current_session()
+    with sess.lock:
+        return ensure_space_locked(sess)["display"]
+
+
+def current() -> dict:
+    """A copy of this session's screen state, creating the screen if needed."""
+    sess = current_session()
+    with sess.lock:
+        ensure_space_locked(sess)
+        return dict(sess.space)
+
+
+def told(text: str = "ok") -> str:
+    """A tool's reply, plus any notices the agent has not seen yet."""
+    sess = current_session()
+    with sess.lock:
+        extra = sess.notices[:]
+        sess.notices.clear()
+    return "\n".join([text, *extra])
+
+
+def regular_file(path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+
+
+def tool_env(screen: dict, extra: dict | None = None) -> dict:
+    env = os.environ.copy()
+    env["DISPLAY"] = screen["display"]
+    xa = screen.get("xauthority")
+    if xa and regular_file(xa):
+        env["XAUTHORITY"] = xa
+    else:
+        env.pop("XAUTHORITY", None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run(*args: str, timeout: float = 30) -> bytes:
+    """Runs a command on this session's screen and returns its stdout."""
+    sess = current_session()
+    with sess.lock:
+        ensure_space_locked(sess)
+        s = dict(sess.space)
+    d = s["display"]
+    try:
+        out = subprocess.run(
+            args,
+            env=tool_env(s),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{args[0]} timed out after {timeout:g}s on {d}") from None
+    except FileNotFoundError:
+        raise RuntimeError(f"{args[0]} is not installed") from None
+    if out.returncode != 0:
+        raise RuntimeError(
+            out.stderr.decode(errors="replace").strip()
+            or f"{args[0]} failed with exit code {out.returncode}"
+        )
+    # xdotool warns on both press and release but exits 0 and sends the other keys.
+    if args[:2] == ("xdotool", "key") and b"No such key name" in out.stderr:
+        warnings = dict.fromkeys(out.stderr.decode(errors="replace").splitlines())
+        raise RuntimeError(told("\n".join(warnings) + "\nOther keys may have been pressed."))
+    return out.stdout
+
+
+def daemon_run_locked(
+    sess: ScreenSession,
+    args: list[str],
+    cwd: str,
+    env_extra: dict | None = None,
+    minimal_env: bool = False,
+) -> dict:
+    """Start args in the session's current space; call with sess.lock held.
+    Returns the actual (possibly recreated) space details plus pid."""
+    ensure_space_locked(sess)
+    s = dict(sess.space)
+    msg = {"op": "run", "argv": args, "cwd": cwd}
+    if env_extra:
+        msg["env"] = env_extra
+    if minimal_env:
+        msg["minimal_env"] = True
+    reply = daemon(sess, msg)
+    return {
+        "pid": int(reply["pid"]),
+        "n": s["n"],
+        "display": s["display"],
+        "runtime": os.path.join(STATES, "spaces", str(s["n"])),
+        "xauthority": s.get("xauthority", ""),
+        "browser_dir": s.get("browser_dir", ""),
+    }
+
+
+def spawn(args: list[str], cwd: str | None = None, env_extra: dict | None = None) -> dict:
+    """Starts a program detached on this session's current screen via the
+    daemon's run op (own session/process group, session cwd, output apps.log)."""
+    sess = current_session()
+    if cwd is None:
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            cwd = "/"
+    with sess.lock:
+        return daemon_run_locked(sess, args, cwd, env_extra=env_extra)
+
+
+# ------------------------------------------------------------------ screen probing
+
+
+def check_screen(d: str, kind: str = "private", xauthority: str = "") -> None:
+    try:
+        probe = subprocess.run(
+            ["xdpyinfo", "-display", d],
+            env=tool_env({"display": d, "xauthority": xauthority}),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=2,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"{kind.capitalize()} screen {d} did not answer X11 within 2 seconds."
+        ) from None
+    except FileNotFoundError:
+        raise RuntimeError("xdpyinfo is not installed; cannot verify the screen") from None
+    if probe.returncode:
+        raise RuntimeError(f"Cannot connect to {kind} screen {d}.")
+
+
+def xprop(d: str, xauthority: str, *args: str) -> str | None:
+    try:
+        out = subprocess.run(
+            ["xprop", *args],
+            env=tool_env({"display": d, "xauthority": xauthority}),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def app_windows(
+    d: str, first_only: bool = False, xauthority: str = ""
+) -> list[str] | None:
+    """Top-level app windows on display d as "id x y width height title" lines,
+    without docks. None if the window manager is not up yet."""
+    env = tool_env({"display": d, "xauthority": xauthority})
+    out = xprop(d, xauthority, "-root", "_NET_CLIENT_LIST")
+    if out is None:
+        raise RuntimeError(f"cannot read windows on {d}")
+    if "window id" not in out:
+        return None  # no _NET_CLIENT_LIST yet: openbox is still starting
+    rows = []
+    for wid in re.findall(r"0x[0-9a-f]+", out.split("#", 1)[1]):
+        kind = xprop(d, xauthority, "-id", wid, "_NET_WM_WINDOW_TYPE")
+        if kind is None or "_NET_WM_WINDOW_TYPE_DOCK" in kind:
+            continue
+        if first_only:
+            return [wid]
+        try:
+            name = subprocess.run(
+                ["xdotool", "getwindowname", wid],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=5,
+            )
+            geo = subprocess.run(
+                ["xwininfo", "-id", wid],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if name.returncode != 0 or geo.returncode != 0:
+            continue
+        place = re.findall(
+            r"^  (?:Absolute upper-left [XY]|Width|Height): +(-?\d+)$",
+            geo.stdout,
+            re.M,
+        )
+        if len(place) >= 4:
+            rows.append(f"{wid} {' '.join(place[-4:])} {name.stdout.strip()}")
+    return rows
+
+
+# ------------------------------------------------------------------ tools
+
+TOOLS: dict = {}
+
+
+def tool(fn):
+    """Registers fn as an MCP tool. Its docstring is the description, and its
+    typed parameters are the input schema."""
+    types = {int: "integer", float: "number", str: "string"}
+    params = inspect.signature(fn).parameters.values()
+    TOOLS[fn.__name__] = (
+        fn,
+        {
+            "name": fn.__name__,
+            "description": inspect.cleandoc(fn.__doc__ or ""),
+            "inputSchema": {
+                "type": "object",
+                "properties": {p.name: {"type": types[p.annotation]} for p in params},
+                "required": [
+                    p.name for p in params if p.default is inspect.Parameter.empty
+                ],
+            },
+        },
+    )
+    return fn
+
+
+@tool
+def screen_info() -> str:
+    """Get the screen for this session. Call this before you start a GUI app.
+    It returns DISPLAY, the exact `export DISPLAY=:N` line and, when Xauth is
+    active, also the `export XAUTHORITY=...` line needed by shell commands
+    (commands need both when Xauth is active), plus the noVNC URL a person can
+    open to watch or take over the screen. It also explains the screen rules,
+    idle/eviction cleanup, and that shells start headless by default."""
+    sess = current_session()
+    s = {}
+    last_error = None
+    for attempt in range(2):
+        s = current()
+        d = s["display"]
+        try:
+            check_screen(d, "private", s.get("xauthority", ""))
+            last_error = None
+            break
+        except RuntimeError as e:
+            last_error = e
+            if attempt == 0:
+                with sess.lock:
+                    drop(sess)
+                continue
+            raise
+    if last_error is not None:
+        raise last_error
+    d = s["display"]
+    xa = s.get("xauthority", "")
+    xauth_active = bool(xa and regular_file(xa))
+    if xauth_active:
+        shell = (
+            f'Run `echo "$DISPLAY"` and `echo "$XAUTHORITY"` in the next shell. '
+            f"If they differ, run:\n"
+            f"  export DISPLAY={d}\n"
+            f"  export XAUTHORITY={xa}"
+        )
+    else:
+        shell = (
+            f'Run `echo "$DISPLAY"` in the next shell. If it differs, run:\n'
+            f"  export DISPLAY={d}"
+        )
+    watch = f"To watch or take over in a browser: {s['novnc_url']}"
+    if xauth_active:
+        auth_guidance = (
+            "Commands need BOTH DISPLAY and XAUTHORITY (use the two export lines "
+            "above, or prefix commands like `DISPLAY=:N XAUTHORITY=... app`). "
+        )
+    else:
+        auth_guidance = (
+            "Xauth is inactive on this screen (-ac fallback), so no XAUTHORITY line "
+            "is returned and DISPLAY alone is enough. "
+        )
+    guidance = (
+        auth_guidance
+        + "Shells start headless by default; you do not need a screen for headless "
+        "tests (use headless Chrome/Playwright for those). For a visible GUI app, "
+        "call screen_info and wait for this reply, check the shell's DISPLAY and "
+        "XAUTHORITY (when Xauth is active), and use the export lines above if they "
+        "differ. Session shells normally get both from the shell hook. To keep a "
+        "GUI app open after its shell command ends, start it with `setsid -f` or "
+        "the launch tool. People can watch and take over the screen at the noVNC "
+        "URL above."
+    )
+    return told(
+        f"Private screen: space {s['n']}, DISPLAY={d}.\n"
+        f"{shell}\n"
+        f"{watch}\n"
+        f"{guidance}\n"
+        f"{screens_lifecycle_text()}"
+    )
+
+
+@tool
+def screenshot():
+    """Take a screenshot of the full screen (1440x900). Other tools use the
+    pixel coordinates of this image."""
+    data = run("import", "-window", "root", "png:-", timeout=20)
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise RuntimeError("screenshot did not return a PNG image")
+    image = Image()
+    image.data = data
+    s = current()
+    hint = ""
+    try:
+        if not app_windows(s["display"], first_only=True, xauthority=s.get("xauthority", "")):
+            hint = (
+                f"No app windows on this screen ({s['display']}) yet. "
+                f"Check that the app started with DISPLAY={s['display']}."
+            )
+    except Exception:
+        pass  # the hint is optional; never fail the screenshot
+    note = told(hint).strip()
+    return [image, note] if note else image
+
+
+def mouse(x: int, y: int, *args: str) -> str:
+    sess = current_session()
+    with sess.mouse_lock:
+        run("xdotool", "mousemove", str(x), str(y), *args)
+    return told()
+
+
+@tool
+def click(x: int, y: int, button: str = "left", count: int = 1) -> str:
+    """Move the mouse to (x, y) and click. button: left, middle, or right.
+    count: 2 gives a double click."""
+    if button not in BUTTONS:
+        raise ValueError(f"unknown button {button!r}; use left, middle, or right")
+    if count < 1:
+        raise ValueError("count must be at least 1")
+    return mouse(x, y, "click", "--repeat", str(count), BUTTONS[button])
+
+
+@tool
+def move(x: int, y: int) -> str:
+    """Move the mouse to (x, y) with no click. Use this for hover menus."""
+    return mouse(x, y)
+
+
+@tool
+def drag(x1: int, y1: int, x2: int, y2: int) -> str:
+    """Drag with the left button from (x1, y1) to (x2, y2)."""
+    # Openbox starts the drag on the first motion. Give it a second one to move the window.
+    return mouse(
+        x1,
+        y1,
+        "mousedown",
+        "1",
+        "sleep",
+        "0.02",
+        "mousemove",
+        str((x1 + x2) // 2),
+        str((y1 + y2) // 2),
+        "sleep",
+        "0.02",
+        "mousemove",
+        str(x2),
+        str(y2),
+        "sleep",
+        "0.02",
+        "mouseup",
+        "1",
+    )
+
+
+def type_keys(text: str) -> None:
+    # It types about 140 characters per second. Leave room for a busy box.
+    run(
+        "xdotool",
+        "type",
+        "--delay",
+        "12",
+        "--",
+        text,
+        timeout=30 + len(text) / 30,
+    )
+
+
+def set_keys(codes: list[str], names: list[str]) -> None:
+    """Puts each key name on a keycode. An empty name frees the keycode."""
+    run(
+        "xmodmap",
+        *[
+            a
+            for code, name in zip(codes, names)
+            for a in ("-e", f"keycode {code} = {name}")
+        ],
+    )
+
+
+def type_with_spare_keys(text: str) -> None:
+    # xdotool puts a character that has no key on a spare key, and takes it off
+    # again right after the press. An app that reads the key later loses the
+    # character. So put them on spare keys before typing, and leave them there
+    # until the app is done. Type in parts if there are more than spare keys.
+    spare = re.findall(r"^keycode +(\d+) =\s*$", run("xmodmap", "-pke").decode(), re.M)
+    if not spare:
+        raise RuntimeError("this screen has no spare keys for characters outside ASCII")
+    try:
+        while text:
+            extra = list(dict.fromkeys(c for c in text if c > "\x9f"))
+            end = (
+                text.index(extra[len(spare)])
+                if len(extra) > len(spare)
+                else len(text)
+            )
+            set_keys(spare, [f"U{ord(c):04X}" for c in extra[: len(spare)]])
+            time.sleep(KEYS_WAIT)
+            type_keys(text[:end])
+            time.sleep(KEYS_WAIT)
+            text = text[end:]
+    finally:
+        set_keys(spare, [""] * len(spare))
+
+
+@tool
+def type_text(text: str) -> str:
+    """Type text into the window that has focus."""
+    sess = current_session()
+    with sess.type_lock:
+        if not text:
+            pass
+        elif text.isascii() or not shutil.which("xmodmap"):
+            type_keys(text)
+        else:
+            type_with_spare_keys(text)
+    return told()
+
+
+@tool
+def key(keys: str) -> str:
+    """Press keys. Use xdotool syntax. Examples: "Return", "ctrl+l", "alt+Tab".
+    For keys in order, use "ctrl+a BackSpace"."""
+    tokens = keys.split()
+    if not tokens:
+        raise ValueError("keys cannot be empty")
+    run("xdotool", "key", "--", *tokens)
+    return told()
+
+
+@tool
+def scroll(x: int, y: int, direction: str = "down", amount: int = 3) -> str:
+    """Scroll at (x, y). direction: up, down, left, or right. amount: number of wheel steps."""
+    if direction not in SCROLL:
+        raise ValueError(f"unknown direction {direction!r}; use up, down, left, or right")
+    if amount < 1:
+        raise ValueError("amount must be at least 1")
+    return mouse(x, y, "click", "--repeat", str(amount), SCROLL[direction])
+
+
+@tool
+def windows() -> str:
+    """List the app windows on this screen. Each row gives: id, x, y, width, height, title."""
+    s = current()
+    rows = app_windows(s["display"], xauthority=s.get("xauthority", ""))
+    if rows is None:
+        return told("no windows yet. The screen is still starting.")
+    return told("\n".join(rows) or "no windows")
+
+
+def chrome_binary() -> str:
+    override = os.environ.get("CODECONTAINER_CHROME_BIN", "").strip()
+    if override:
+        path = shutil.which(override) if os.sep not in override else override
+        if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+            raise RuntimeError(f"CODECONTAINER_CHROME_BIN is not executable: {override}")
+        return path
+    paths = glob.glob("/ms-playwright/chromium-*/chrome-linux*/chrome")
+    if paths:
+        def version_key(path: str):
+            return [int(x) for x in re.findall(r"\d+", path)]
+
+        return max(paths, key=version_key)
+    wrapper = os.path.realpath("/usr/local/bin/chromium")
+    for name in ("google-chrome-stable", "google-chrome", "chromium-browser", "chromium"):
+        found = shutil.which(name)
+        if found and os.path.realpath(found) != wrapper:
+            return found
+    raise RuntimeError(
+        "no Chromium/Chrome binary found (looked under /ms-playwright and PATH)"
+    )
+
+
+def validate_url(url) -> str:
+    if not isinstance(url, str) or not url:
+        raise ValueError("url must be a non-empty http:// or https:// URL")
+    if url.startswith("-"):
+        raise ValueError("url must not start with '-'")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("url must not contain whitespace or control characters")
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        raise ValueError("url must be an http:// or https:// URL")
+    return url
+
+
+def validate_browser_paths(s: dict, uid: int, gid: int) -> tuple[str, dict]:
+    """Validate daemon-created per-space browser paths without creating/chowning
+    anything. Top-level entries live in a root-owned 0711 unguessable directory,
+    owned by the space's unique unprivileged uid; other browser uids cannot read
+    its 0600 Xauthority or traverse its 0700 profile/home/config/cache dirs."""
+    if (
+        isinstance(uid, bool)
+        or isinstance(gid, bool)
+        or not isinstance(uid, int)
+        or not isinstance(gid, int)
+        or uid < 1000
+        or gid < 1
+        or uid == os.geteuid()
+        or gid == os.getegid()
+    ):
+        raise RuntimeError(f"screen {s['n']} has invalid per-space browser uid/gid")
+    expected_root = 0 if os.geteuid() == 0 else os.getuid()
+    bdir = s.get("browser_dir")
+    if not isinstance(bdir, str) or not os.path.isabs(bdir):
+        raise RuntimeError(f"screen {s['n']} has no browser directory")
+    try:
+        st = os.lstat(bdir)
+    except OSError as e:
+        raise RuntimeError(f"cannot inspect browser directory: {e}") from None
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISDIR(st.st_mode)
+        or st.st_uid != expected_root
+        or stat.S_IMODE(st.st_mode) != 0o711
+    ):
+        raise RuntimeError(
+            f"screen {s['n']} browser directory is not trusted root-owned 0711 state"
+        )
+    paths: dict = {}
+    for key, sub in (
+        ("browser_profile", "profile"),
+        ("browser_home", "home"),
+        ("browser_config", "config"),
+        ("browser_cache", "cache"),
+    ):
+        expected = os.path.join(bdir, sub)
+        if s.get(key) != expected:
+            raise RuntimeError(f"screen {s['n']} browser {sub} path mismatch")
+        try:
+            pst = os.lstat(expected)
+        except OSError as e:
+            raise RuntimeError(f"browser {sub} dir missing: {e}") from None
+        if (
+            stat.S_ISLNK(pst.st_mode)
+            or not stat.S_ISDIR(pst.st_mode)
+            or pst.st_uid != uid
+            or pst.st_gid != gid
+            or (pst.st_mode & 0o077) != 0
+        ):
+            raise RuntimeError(
+                f"screen {s['n']} browser {sub} dir is not private to its per-space uid"
+            )
+        paths[key] = expected
+    xa = s.get("browser_xauthority") or ""
+    if xa:
+        expected_xa = os.path.join(bdir, "Xauthority")
+        if xa != expected_xa:
+            raise RuntimeError(f"screen {s['n']} browser Xauthority path mismatch")
+        try:
+            xst = os.lstat(xa)
+        except OSError as e:
+            raise RuntimeError(f"browser Xauthority missing: {e}") from None
+        if (
+            stat.S_ISLNK(xst.st_mode)
+            or not stat.S_ISREG(xst.st_mode)
+            or xst.st_uid != uid
+            or xst.st_gid != gid
+            or stat.S_IMODE(xst.st_mode) != 0o600
+        ):
+            raise RuntimeError(
+                f"screen {s['n']} browser Xauthority is not 0600 per-space-uid state"
+            )
+        paths["browser_xauthority"] = xa
+    else:
+        paths["browser_xauthority"] = ""
+    return bdir, paths
+
+
+def browser_env(paths: dict) -> dict:
+    """Minimal allowlist environment for the sandboxed browser: no daemon
+    secrets (GH_TOKEN/GITHUB_TOKEN/etc.), only what Chromium needs."""
+    env = {
+        "PATH": os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin",
+        "HOME": paths["browser_home"],
+        "XDG_CONFIG_HOME": paths["browser_config"],
+        "XDG_CACHE_HOME": paths["browser_cache"],
+        "USER": "browser",
+        "LOGNAME": "browser",
+    }
+    for var in ("LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ", "TMPDIR"):
+        if var in os.environ:
+            env[var] = os.environ[var]
+    if paths.get("browser_xauthority"):
+        env["XAUTHORITY"] = paths["browser_xauthority"]
+    return env
+
+
+@tool
+def open_url(url: str) -> str:
+    """Open an http/https URL in a new Chromium window on this screen. The
+    browser runs under this space's unique unprivileged uid/gid with a minimal
+    env and its daemon-created per-screen profile/auth dir outside the state dir."""
+    url = validate_url(url)
+    binary = chrome_binary()
+    setpriv = shutil.which("setpriv")
+    if not setpriv:
+        raise RuntimeError("setpriv is not installed; cannot drop privileges for the browser")
+    sess = current_session()
+    with sess.lock:
+        ensure_space_locked(sess)
+        s = dict(sess.space)
+        uid = s.get("browser_uid")
+        gid = s.get("browser_gid")
+        browser_dir, paths = validate_browser_paths(s, uid, gid)
+        profile = paths["browser_profile"]
+        env = browser_env(paths)
+        args = [
+            setpriv,
+            f"--reuid={uid}",
+            f"--regid={gid}",
+            "--clear-groups",
+            binary,
+            *CHROME,
+        ]
+        # No --no-sandbox unless explicitly opted in; Chromium sandbox works
+        # because the process runs as the unprivileged per-space uid.
+        if os.environ.get("CODECONTAINER_CHROME_NO_SANDBOX") == "1":
+            args.append("--no-sandbox")
+        args += [f"--user-data-dir={profile}", "--new-window", url]
+        # Browser cwd is the root-owned 0711 browser dir (readable/traversable
+        # by the browser uid), never the session workspace under /root.
+        daemon_run_locked(
+            sess, args, browser_dir, env_extra=env, minimal_env=True
+        )
+    return told("opened. Wait for it to load. Then take a screenshot.")
+
+
+@tool
+def launch(command: str) -> str:
+    """Start a GUI program on this screen. Examples: "xterm", an AppImage path,
+    "pnpm dev:desktop". It runs in a login shell in your working directory.
+    This tool does not wait for it. Output goes to the screen's apps.log. The
+    reply names the process id."""
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("command cannot be empty")
+    sess = current_session()
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = "/"
+    with sess.lock:
+        result = daemon_run_locked(sess, ["bash", "-lc", command], cwd)
+    log_path = os.path.join(result["runtime"], "apps.log")
+    return told(f"started (pid {result['pid']}). Output goes to {log_path}.")
+
+
+@tool
+def wait(seconds: float = 1.0) -> str:
+    """Wait up to 30 seconds. Use this while a page or app loads."""
+    time.sleep(max(0.0, min(float(seconds), 30.0)))
+    return told()
+
+
+# ------------------------------------------------------------------ MCP over stdio
+
+out_lock = threading.Lock()
+
+
+def send(msg: dict) -> None:
+    with out_lock:
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+
+def content(result) -> list[dict]:
+    """A tool's return value as MCP content blocks."""
+    items = result if isinstance(result, list) else [result]
+    return [
+        (
+            {"type": "image", "data": base64.b64encode(i.data).decode(), "mimeType": "image/png"}
+            if isinstance(i, Image)
+            else {"type": "text", "text": str(i)}
+        )
+        for i in items
+    ]
+
+
+def call(rid, params: dict) -> None:
+    """Runs one tool call and sends its result. Tool errors go back to the
+    agent as an error result, not a protocol error."""
+    try:
+        name = params["name"]
+        if name not in TOOLS:
+            raise KeyError(f"unknown tool {name!r}")
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be a JSON object")
+    except Exception as e:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "content": [
+                        {"type": "text", "text": f"{type(e).__name__}: {e}"}
+                    ],
+                    "isError": True,
+                },
+            }
+        )
+        return
+    try:
+        sess = acquire_session(params)
+    except Exception as e:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "content": [
+                        {"type": "text", "text": f"{type(e).__name__}: {e}"}
+                    ],
+                    "isError": True,
+                },
+            }
+        )
+        return
+    _tls.session = sess
+    try:
+        result = {"content": content(TOOLS[name][0](**args))}
+    except Exception as e:
+        result = {
+            "content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}],
+            "isError": True,
+        }
+    finally:
+        _tls.session = None
+        release_session(sess)
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+
+def serve() -> None:
+    """Reads JSON-RPC requests from stdin, one per line. Tool calls run in
+    their own threads, so a long wait does not block a screenshot."""
+    start_reaper()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        rid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        if rid is None or method is None:
+            continue  # a notification, or a reply to us
+        if method == "tools/call":
+            if not isinstance(params, dict):
+                params = {}
+            threading.Thread(target=call, args=(rid, params), daemon=True).start()
+            continue
+        if method == "initialize":
+            proto = (
+                params.get("protocolVersion", "2025-06-18")
+                if isinstance(params, dict)
+                else "2025-06-18"
+            )
+            result = {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "desktop", "version": "1"},
+                "instructions": SCREENS,
+            }
+        elif method == "tools/list":
+            result = {"tools": [schema for _, schema in TOOLS.values()]}
+        elif method == "ping":
+            result = {}
+        elif method.startswith("notifications/"):
+            continue
+        else:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {"code": -32601, "message": f"no method {method}"},
+                }
+            )
+            continue
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+
+def main(argv: list[str]) -> int:
+    if any(arg in ("-h", "--help", "help") for arg in argv):
+        print(USAGE)
+        return 0
+    if argv:
+        print(f"desktop-mcp: unknown argument '{argv[0]}'", file=sys.stderr)
+        return 2
+    serve()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

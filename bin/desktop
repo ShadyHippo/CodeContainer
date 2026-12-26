@@ -270,7 +270,7 @@ cmd_start() {
   trap 'exit 129' HUP
 
   local xvfb_pid='' openbox_pid='' vnc_pid='' web_pid=''
-  Xvfb -displayfd 3 -screen 0 "${size}x24" -nolisten tcp -ac \
+  Xvfb -displayfd 3 -screen 0 "${size}x24" -nolisten tcp -ac -noreset \
     >"$dir/xvfb.log" 2>&1 3>"$dir/display" 9>&- &
   xvfb_pid=$!
   STARTED_PIDS+=("$xvfb_pid")
@@ -295,6 +295,12 @@ cmd_start() {
     sleep 0.1
   done
   [ -S "/tmp/.X11-unix/X$num" ] || die "X display $display did not come up"
+
+  # Optional X resources (xterm fonts/colors); best effort.
+  if command -v xrdb >/dev/null 2>&1 && [ -f /etc/X11/Xresources/90-codecontainer ]; then
+    DISPLAY="$display" xrdb -merge /etc/X11/Xresources/90-codecontainer \
+      </dev/null >/dev/null 2>&1 || true
+  fi
 
   DISPLAY="$display" openbox >"$dir/openbox.log" 2>&1 9>&- &
   openbox_pid=$!

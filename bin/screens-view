@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""screens-view - authenticated local web viewer for per-session agent screens.
+
+Serves a small dark picker page listing live agent screens published by the
+screens daemon in spaces.json, plus JSON endpoints for the page to poll.
+
+    screens-view [--port N] [--token TOKEN] [--help]
+
+The viewer binds 0.0.0.0. The page and its static assets are non-secret; the
+JSON endpoints require the per-launch token in an Authorization: Bearer
+header. The printed link carries the token in the URL fragment (#token=...),
+so it never reaches the server or any other local service. State directory:
+CODECONTAINER_SCREENS_DIR (default /tmp/codecontainer-screens).
+"""
+
+import argparse
+import errno
+import hmac
+import json
+import mimetypes
+import os
+import random
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, unquote, urlsplit
+
+DEFAULT_STATE_DIR = "/tmp/codecontainer-screens"
+PRIMARY_ASSET_DIR = "/usr/local/share/codecontainer/screen-viewer"
+RESERVED_PORTS = (3773, 4096)
+RETRY_DELAYS = (0.0, 0.02, 0.05)
+CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "frame-src http: https: data:; "
+    "child-src http: https:; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'none'; "
+    "frame-ancestors *"
+)
+
+
+def state_dir():
+    raw = os.environ.get("CODECONTAINER_SCREENS_DIR") or DEFAULT_STATE_DIR
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+def asset_dir():
+    if os.path.isdir(PRIMARY_ASSET_DIR):
+        return PRIMARY_ASSET_DIR
+    here = os.path.dirname(os.path.realpath(__file__))
+    return os.path.normpath(os.path.join(here, "..", "config", "screen-viewer"))
+
+
+def detect_host():
+    """Match bin/desktop's detect_host; return None if no real address found."""
+    host = os.environ.get("PREVIEW_HOST", "").strip()
+    if host:
+        return host
+    try:
+        out = subprocess.run(
+            ["ip", "-4", "route", "get", "1.1.1.1"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        ).stdout
+        fields = out.split()
+        for i, tok in enumerate(fields):
+            if tok == "src" and i + 1 < len(fields):
+                host = fields[i + 1]
+                break
+    except (OSError, subprocess.SubprocessError):
+        host = ""
+    if host:
+        return host
+    try:
+        out = subprocess.run(
+            ["hostname", "-I"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        ).stdout
+        fields = out.split()
+        if fields:
+            return fields[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def valid_port(value):
+    try:
+        p = int(value)
+    except (TypeError, ValueError):
+        return None
+    if 0 < p <= 65535:
+        return p
+    return None
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+    auth_token = ""
+
+
+def bind_server(port_arg):
+    """Bind 0.0.0.0 on the requested port / env / range / ephemeral port."""
+    host = "0.0.0.0"
+
+    # Validate PORT_BASE/PORT_END whenever either is set, even if --port or
+    # SCREENS_VIEW_PORT supplies an explicit port: malformed ranges are errors.
+    range_ports = None
+    range_desc = None
+    base_raw = os.environ.get("PORT_BASE", "").strip()
+    end_raw = os.environ.get("PORT_END", "").strip()
+    if base_raw or end_raw:
+        if not (base_raw.isdigit() and end_raw.isdigit()):
+            raise SystemExit(
+                "screens-view: PORT_BASE and PORT_END must both be integer ports"
+            )
+        base, end = int(base_raw), int(end_raw)
+        if base < 1 or end < 1 or base > end or end > 65535:
+            raise SystemExit(
+                "screens-view: invalid PORT_BASE/PORT_END range "
+                "(ports must be 1..65535 and BASE <= END)"
+            )
+        range_ports = [p for p in range(base, end + 1) if p not in RESERVED_PORTS]
+        random.shuffle(range_ports)
+        range_desc = f"{base}-{end}"
+
+    explicit = None
+    if port_arg is not None:
+        explicit = port_arg
+        source = "--port"
+    else:
+        env_port = os.environ.get("SCREENS_VIEW_PORT", "").strip()
+        if env_port:
+            p = valid_port(env_port)
+            if p is None:
+                raise SystemExit(f"screens-view: invalid SCREENS_VIEW_PORT '{env_port}'")
+            explicit = p
+            source = "SCREENS_VIEW_PORT"
+
+    if explicit is not None:
+        if explicit in RESERVED_PORTS:
+            raise SystemExit(
+                f"screens-view: port {explicit} ({source}) is reserved for "
+                "T3 Code/OpenCode; choose another port"
+            )
+        try:
+            return Server((host, explicit), Handler), explicit
+        except OSError as exc:
+            raise SystemExit(
+                f"screens-view: cannot bind {host}:{explicit} ({source}): {exc.strerror or exc}"
+            )
+
+    if range_ports is not None:
+        for port in range_ports:
+            try:
+                return Server((host, port), Handler), port
+            except OSError:
+                continue
+        raise SystemExit(
+            f"screens-view: no free port in PORT_BASE..PORT_END ({range_desc})"
+        )
+
+    for _ in range(50):
+        try:
+            httpd = Server((host, 0), Handler)
+        except OSError as exc:
+            raise SystemExit(f"screens-view: cannot bind an ephemeral port: {exc}")
+        if httpd.server_address[1] not in RESERVED_PORTS:
+            return httpd, None
+        httpd.server_close()
+    raise SystemExit("screens-view: cannot find a free ephemeral port")
+
+
+def parse_spaces_text(text):
+    data = json.loads(text)
+    if not isinstance(data, list):
+        return None, "spaces.json is not a JSON array"
+    return normalize_spaces(data), None
+
+
+def _as_str(value):
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return ""
+
+
+def _as_int(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value == int(value):
+            return int(value)
+        return None
+    if isinstance(value, str):
+        try:
+            return int(value.strip(), 10)
+        except ValueError:
+            return None
+    return None
+
+
+def _as_num(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        try:
+            v = float(value.strip())
+            if v == int(v):
+                return int(v)
+            return v
+        except ValueError:
+            return None
+    return None
+
+
+def normalize_spaces(items):
+    out = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        n = _as_int(item.get("n"))
+        if n is None:
+            n = idx + 1
+        entry = {
+            "n": n,
+            "display": _as_str(item.get("display")),
+            "key": _as_str(item.get("key")),
+            "label": _as_str(item.get("label")),
+            "vnc_port": _as_int(item.get("vnc_port")),
+            "web_port": _as_int(item.get("web_port")),
+            "novnc_url": _as_str(item.get("novnc_url")),
+            "since": _as_num(item.get("since")),
+            "cwd": _as_str(item.get("cwd")),
+        }
+        if not entry["display"] and isinstance(entry["n"], int):
+            entry["display"] = f":{100 + entry['n']}"
+        out.append(entry)
+    return out
+
+
+class StateProblem(Exception):
+    def __init__(self, reason, error=None):
+        super().__init__(error or reason)
+        self.reason = reason
+        self.error = error
+
+
+def _open_spaces_file(path, uid):
+    """Open spaces.json without following symlinks; verify owner and type."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        raise StateProblem("missing_file")
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StateProblem(
+                "unsafe_spaces_file", "spaces.json is a symlink; refusing to read it"
+            )
+        raise StateProblem("file_unreadable", exc.strerror or str(exc))
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise StateProblem(
+                "unsafe_spaces_file", "spaces.json is not a regular file"
+            )
+        if fst.st_uid != uid:
+            raise StateProblem(
+                "unsafe_spaces_file",
+                f"spaces.json is owned by uid {fst.st_uid}, not {uid}",
+            )
+        return os.fdopen(fd, "r", encoding="utf-8"), fst
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def read_state():
+    """Read spaces.json without caching. Returns (spaces, status_dict)."""
+    sdir = state_dir()
+    path = os.path.join(sdir, "spaces.json")
+    uid = os.getuid()
+    status = {
+        "state_dir": sdir,
+        "spaces_file": path,
+        "state_dir_exists": False,
+        "state_dir_trusted": False,
+        "state_dir_uid": None,
+        "spaces_file_exists": False,
+        "spaces_file_trusted": False,
+        "spaces_file_uid": None,
+        "parse_ok": False,
+        "reason": None,
+        "error": None,
+        "spaces_count": 0,
+        "updated_at": None,
+        "sockets": [],
+        "server_time": time.time(),
+    }
+    empty = []
+
+    try:
+        st_dir = os.lstat(sdir)
+    except FileNotFoundError:
+        status["reason"] = "missing_state_dir"
+        return empty, status
+    except OSError as exc:
+        status["reason"] = "state_dir_unreadable"
+        status["error"] = exc.strerror or str(exc)
+        return empty, status
+
+    status["state_dir_exists"] = True
+    status["state_dir_uid"] = st_dir.st_uid
+    if stat.S_ISLNK(st_dir.st_mode):
+        status["reason"] = "unsafe_state_dir"
+        status["error"] = "state directory is a symlink; refusing to use it"
+        return empty, status
+    if not stat.S_ISDIR(st_dir.st_mode):
+        status["reason"] = "state_dir_not_dir"
+        status["error"] = f"{sdir} is not a directory"
+        return empty, status
+    if st_dir.st_uid != uid:
+        status["reason"] = "unsafe_state_dir"
+        status["error"] = f"state directory is owned by uid {st_dir.st_uid}, not {uid}"
+        return empty, status
+    status["state_dir_trusted"] = True
+
+    # Best-effort report of any daemon socket present alongside the state file.
+    try:
+        sockets = []
+        for name in sorted(os.listdir(sdir)):
+            full = os.path.join(sdir, name)
+            try:
+                if stat.S_ISSOCK(os.lstat(full).st_mode):
+                    sockets.append(name)
+            except OSError:
+                pass
+        status["sockets"] = sockets
+    except OSError:
+        pass
+
+    try:
+        st_file = os.lstat(path)
+    except FileNotFoundError:
+        status["reason"] = "missing_file"
+        return empty, status
+    except OSError as exc:
+        status["reason"] = "file_unreadable"
+        status["error"] = exc.strerror or str(exc)
+        return empty, status
+
+    status["spaces_file_exists"] = True
+    status["spaces_file_uid"] = st_file.st_uid
+    status["updated_at"] = st_file.st_mtime
+    if stat.S_ISLNK(st_file.st_mode):
+        status["reason"] = "unsafe_spaces_file"
+        status["error"] = "spaces.json is a symlink; refusing to read it"
+        return empty, status
+    if not stat.S_ISREG(st_file.st_mode):
+        status["reason"] = "unsafe_spaces_file"
+        status["error"] = "spaces.json is not a regular file"
+        return empty, status
+    if st_file.st_uid != uid:
+        status["reason"] = "unsafe_spaces_file"
+        status["error"] = f"spaces.json is owned by uid {st_file.st_uid}, not {uid}"
+        return empty, status
+    status["spaces_file_trusted"] = True
+
+    last_err = None
+    for delay in RETRY_DELAYS:
+        if delay:
+            time.sleep(delay)
+        try:
+            fh, fst = _open_spaces_file(path, uid)
+        except StateProblem as prob:
+            if prob.reason == "missing_file":
+                status["spaces_file_exists"] = False
+                status["spaces_file_trusted"] = False
+                status["updated_at"] = None
+                status["reason"] = "missing_file"
+                return empty, status
+            status["reason"] = prob.reason
+            status["error"] = prob.error
+            if prob.reason == "unsafe_spaces_file":
+                status["spaces_file_trusted"] = False
+            return empty, status
+
+        try:
+            with fh:
+                raw = fh.read()
+        except UnicodeDecodeError:
+            last_err = "invalid_json: spaces.json is not valid UTF-8"
+            continue
+        except OSError as exc:
+            status["reason"] = "file_unreadable"
+            status["error"] = exc.strerror or str(exc)
+            return empty, status
+
+        status["updated_at"] = fst.st_mtime
+        if not raw.strip():
+            last_err = "empty"
+            continue
+        try:
+            parsed, err = parse_spaces_text(raw)
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+            last_err = f"invalid_json: {exc}"
+            continue
+        if err:
+            last_err = err
+            continue
+        status["parse_ok"] = True
+        status["spaces_count"] = len(parsed)
+        return parsed, status
+
+    try:
+        end_st = os.lstat(path)
+    except FileNotFoundError:
+        status["spaces_file_exists"] = False
+        status["spaces_file_trusted"] = False
+        status["spaces_file_uid"] = None
+        status["updated_at"] = None
+        status["reason"] = "missing_file"
+        return empty, status
+    except OSError as exc:
+        status["reason"] = "file_unreadable"
+        status["error"] = exc.strerror or str(exc)
+        return empty, status
+
+    if stat.S_ISLNK(end_st.st_mode):
+        status["spaces_file_exists"] = True
+        status["spaces_file_trusted"] = False
+        status["spaces_file_uid"] = end_st.st_uid
+        status["reason"] = "unsafe_spaces_file"
+        status["error"] = "spaces.json is a symlink; refusing to read it"
+        return empty, status
+    if not stat.S_ISREG(end_st.st_mode):
+        status["spaces_file_exists"] = True
+        status["spaces_file_trusted"] = False
+        status["spaces_file_uid"] = end_st.st_uid
+        status["reason"] = "unsafe_spaces_file"
+        status["error"] = "spaces.json is not a regular file"
+        return empty, status
+    if end_st.st_uid != uid:
+        status["spaces_file_exists"] = True
+        status["spaces_file_trusted"] = False
+        status["spaces_file_uid"] = end_st.st_uid
+        status["reason"] = "unsafe_spaces_file"
+        status["error"] = f"spaces.json is owned by uid {end_st.st_uid}, not {uid}"
+        return empty, status
+
+    if last_err == "empty":
+        status["reason"] = "empty_file"
+        status["error"] = "spaces.json is empty"
+    else:
+        status["reason"] = "invalid_json"
+        if last_err and last_err.startswith("invalid_json:"):
+            status["error"] = last_err.split(":", 1)[1].strip()
+        else:
+            status["error"] = last_err or "spaces.json could not be parsed"
+    return empty, status
+
+
+def safe_asset_path(rel):
+    """Resolve a /static/ path beneath the asset dir, or return None."""
+    if not rel or "\x00" in rel or "\\" in rel:
+        return None
+    root = os.path.realpath(asset_dir())
+    candidate = os.path.realpath(os.path.join(root, rel))
+    try:
+        if os.path.commonpath([root, candidate]) != root:
+            return None
+    except ValueError:
+        return None
+    if candidate == root:
+        return None
+    try:
+        st = os.stat(candidate)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return candidate
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "screens-view/1.0"
+    protocol_version = "HTTP/1.1"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        # Never log request lines: they may carry ?token=... credentials.
+        return
+
+    def _send_bytes(self, status, body, content_type, extra_headers=None, head=False):
+        headers = {
+            "Content-Type": content_type,
+            "Content-Length": str(len(body)),
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": CSP,
+            "Cache-Control": "no-store",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        self.send_response(status)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        if not head and body:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    def _send_json(self, obj, status=200, head=False):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(
+            status, body, "application/json; charset=utf-8", head=head
+        )
+
+    def _send_401(self, head=False, close=False):
+        extra = {"WWW-Authenticate": 'Bearer realm="screens-view"'}
+        if close:
+            extra["Connection"] = "close"
+            self.close_connection = True
+        self._send_bytes(
+            401,
+            b"401 Unauthorized\n",
+            "text/plain; charset=utf-8",
+            extra_headers=extra,
+            head=head,
+        )
+
+    def _send_404(self, head=False, close=False):
+        extra = {}
+        if close:
+            extra["Connection"] = "close"
+            self.close_connection = True
+        self._send_bytes(
+            404,
+            b"404 Not Found\n",
+            "text/plain; charset=utf-8",
+            extra_headers=extra,
+            head=head,
+        )
+
+    def _authorized_bearer(self):
+        """Require Authorization: Bearer <token>; constant-time compare."""
+        token = getattr(self.server, "auth_token", "")
+        if not token:
+            return False
+        try:
+            header = self.headers.get("Authorization", "") or ""
+        except Exception:
+            return False
+        if len(header) < 7 or header[:7].lower() != "bearer ":
+            return False
+        supplied = header[7:]
+        try:
+            return hmac.compare_digest(
+                supplied.encode("utf-8"), token.encode("utf-8")
+            )
+        except Exception:
+            return False
+
+    def _serve_index(self, head=False):
+        root = os.path.realpath(asset_dir())
+        path = os.path.join(root, "index.html")
+        try:
+            with open(path, "rb") as fh:
+                body = fh.read()
+        except OSError:
+            self._send_bytes(
+                500,
+                b"screens-view: viewer assets are missing (index.html not found)\n",
+                "text/plain; charset=utf-8",
+                head=head,
+            )
+            return
+        self._send_bytes(200, body, "text/html; charset=utf-8", head=head)
+
+    def _serve_static(self, rel, head=False):
+        path = safe_asset_path(rel)
+        if path is None:
+            self._send_404(head=head)
+            return
+        try:
+            with open(path, "rb") as fh:
+                body = fh.read()
+        except OSError:
+            self._send_404(head=head)
+            return
+        ctype, _ = mimetypes.guess_type(path)
+        if not ctype:
+            ctype = "application/octet-stream"
+        if ctype.startswith("text/") or ctype in (
+            "application/javascript",
+            "application/json",
+            "image/svg+xml",
+        ):
+            ctype = ctype + "; charset=utf-8"
+        self._send_bytes(
+            200,
+            body,
+            ctype,
+            extra_headers={"Cache-Control": "no-cache"},
+            head=head,
+        )
+
+    def _handle(self, head=False):
+        try:
+            parsed = urlsplit(self.path)
+            path = parsed.path or "/"
+            if path in ("/", "/index.html"):
+                self._serve_index(head=head)
+            elif path.startswith("/static/"):
+                rel = unquote(path[len("/static/"):])
+                self._serve_static(rel, head=head)
+            elif path in ("/spaces.json", "/status.json"):
+                if not self._authorized_bearer():
+                    self._send_401(head=head)
+                    return
+                if path == "/spaces.json":
+                    spaces, _status = read_state()
+                    self._send_json(spaces, head=head)
+                else:
+                    _spaces, status = read_state()
+                    self._send_json(status, head=head)
+            else:
+                self._send_404(head=head)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            sys.stderr.write(f"screens-view: request error: {exc}\n")
+            try:
+                self._send_bytes(
+                    500,
+                    b"500 Internal Server Error\n",
+                    "text/plain; charset=utf-8",
+                    head=head,
+                )
+            except Exception:
+                pass
+
+    def _reject_method(self):
+        try:
+            path = urlsplit(self.path).path or "/"
+        except Exception:
+            path = ""
+        # Do not read the request body; close rather than desync keep-alive.
+        self.close_connection = True
+        if path in ("/spaces.json", "/status.json") and not self._authorized_bearer():
+            self._send_401(close=True)
+        else:
+            self._send_404(close=True)
+
+    def do_GET(self):
+        self._handle(head=False)
+
+    def do_HEAD(self):
+        self._handle(head=True)
+
+    def do_POST(self):
+        self._reject_method()
+
+    do_PUT = do_POST
+    do_DELETE = do_POST
+    do_PATCH = do_POST
+    do_OPTIONS = do_POST
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="screens-view",
+        description=(
+            "Serve a web picker for live agent screens published in spaces.json. "
+            "Binds 0.0.0.0 and prints the reachable URL with a per-launch token in "
+            "the URL fragment; JSON endpoints require the matching Bearer token."
+        ),
+        epilog=(
+            "Environment: CODECONTAINER_SCREENS_DIR (state dir, default "
+            "/tmp/codecontainer-screens), SCREENS_VIEW_PORT (default port), "
+            "PORT_BASE/PORT_END (published port range), PREVIEW_HOST (URL host), "
+            "CODECONTAINER_VIEW_TOKEN (viewer auth token override)."
+        ),
+    )
+    p.add_argument(
+        "--port",
+        type=int,
+        metavar="N",
+        help="TCP port to listen on (default: SCREENS_VIEW_PORT, then a free "
+        "port in PORT_BASE..PORT_END, else an ephemeral port)",
+    )
+    p.add_argument(
+        "--token",
+        metavar="TOKEN",
+        help="shared auth token for API requests (printable ASCII, no spaces; "
+        "default: CODECONTAINER_VIEW_TOKEN, else a random per-launch token); "
+        "printed in the URL fragment",
+    )
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.port is not None and not (1 <= args.port <= 65535):
+        parser.error("--port must be between 1 and 65535")
+    if args.token is not None and args.token == "":
+        parser.error("--token must not be empty")
+
+    if args.token is not None:
+        token = args.token
+    else:
+        token = os.environ.get("CODECONTAINER_VIEW_TOKEN") or ""
+    if not token:
+        token = secrets.token_urlsafe(32)
+    if any(ord(c) < 0x21 or ord(c) > 0x7E for c in token):
+        parser.error("viewer token must be printable ASCII without spaces (0x21-0x7E)")
+
+    host = detect_host()
+    if not host:
+        raise SystemExit(
+            "screens-view: cannot determine a reachable host address; set PREVIEW_HOST"
+        )
+
+    httpd, _chosen = bind_server(args.port)
+    httpd.auth_token = token
+    port = httpd.server_address[1]
+    url = f"http://{host}:{port}/#token={quote(token, safe='')}"
+
+    stop_once = threading.Event()
+
+    def request_shutdown(signum, _frame):
+        if stop_once.is_set():
+            return
+        stop_once.set()
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+
+    print(url, flush=True)
+    try:
+        httpd.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

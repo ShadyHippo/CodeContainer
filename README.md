@@ -38,6 +38,7 @@ Laptop / phone
 - [Security model](#security-model)
 - [Configuration](#configuration)
 - [Operating it](#operating-it)
+- [Agent screens and self-check](#agent-screens-and-self-check)
 - [Releasing a container](#releasing-a-container)
 - [Pairing a device](#pairing-a-device)
 - [VS Code over SSH](#vs-code-over-ssh)
@@ -198,8 +199,11 @@ irreplaceable data.
 - **The browser is not root.** Chromium runs as the unprivileged `browser` user
   through the `chromium` wrapper, so it keeps its renderer sandbox (root cannot
   sandbox at all) and a compromised renderer cannot read `GH_TOKEN`,
-  `~/Projects` or `~/.t3code`. Playwright launched directly from Node still
-  runs as root; use the wrapper for anything you do not trust.
+  `~/Projects` or `~/.t3code`. Per-session screen browsers launched by
+  `desktop-mcp` run under a distinct unprivileged numeric uid per screen, so
+  one screen's browser profile/cookies are isolated from another's. Playwright
+  launched directly from Node still runs as root; use the wrapper for anything
+  you do not trust.
 - **SSH egress blocked at the host.** `scripts/no-ssh-egress.sh` REJECTs
   container → tcp/22 and tcp/2222 in both `DOCKER-USER` (*other* LAN machines)
   and `INPUT` (*the host itself*). Compose cannot express this — egress
@@ -276,13 +280,14 @@ or it vanishes on the next rebuild. The rules:
 | 3D/GUI apps (Blender, OrcaSlicer, OpenSCAD, FreeCAD) | `/root/.local/opt` | `install-3d <tool>` installs the latest into `~/.local/opt/<tool>-<version>/`, links ~/.local/bin/<tool>, and keeps the previous version. No image rebuild; AppImages are extracted, so no FUSE is needed |
 | apt packages (`apt-get install`) | **not durable** | lands in the container layer; fine for "right now", lost on rebuild. Add to the Dockerfile if you want it permanent |
 
-**GUI apps get a virtual desktop, not an image update.** `desktop start` brings
-up a throwaway X session (`Xvfb` + `openbox` + `x11vnc`) served through noVNC on
-a reachable port; open the printed URL in a Preview tab and drive the pointer
-there. `desktop run -- <app>` launches a program on that display, `desktop stop`
-tears the session down. The image only carries the X/VNC plumbing; the apps
-themselves stay in `~/.local/opt` and update with `install-3d`. The `desktop`
-skill holds the workflow.
+**GUI apps get a screen, not an image update.** Each agent session gets a
+private X display on its first `desktop-mcp` tool call; `screen_info` returns
+the exact `export DISPLAY=:N` and, when Xauth is active, `export
+XAUTHORITY=...` lines plus a noVNC URL. The shared `desktop` CLI remains a
+throwaway X session (`Xvfb` + `openbox` + `x11vnc`) served through noVNC on a
+reachable port. The image only carries the X/VNC plumbing; the apps themselves
+stay in `~/.local/opt` and update with `install-3d`. The `desktop` skill holds
+the workflow.
 
 **Disc rips → Jellyfin is a supported path**, not something an agent has to
 improvise. `discforge` probes a title, classifies it with `idet` (progressive /
@@ -326,6 +331,148 @@ The scratch wipe refuses to run unless it is pointed at a real mountpoint, and
 refuses `/`, `/root` and `/root/Projects` by name — so a misconfigured path
 cannot delete your
 projects.
+
+## Agent screens and self-check
+
+Each agent session can have its own private screen without a shared desktop:
+the `desktop-mcp` stdio MCP server exposes `screen_info`, `screenshot`,
+`click`, `move`, `drag`, `type_text`, `key`, `scroll`, `windows`, `open_url`,
+`launch` and `wait`. On the first desktop tool call it creates a 1440x900 X
+display `:100+n` (Xvfb + openbox + x11vnc + websockify/noVNC, with a per-space
+Xauthority cookie unless Xauth falls back to `-ac`; the screen browser runs
+under a distinct unprivileged numeric uid per screen). Screens are created only
+by `desktop-mcp`; the `screens` CLI lists, stops, views and runs the daemon.
+
+**Lifecycle.** OpenCode shares one MCP process across sessions, so a T3 or
+OpenCode session ending does **not** immediately destroy its screen. Idle TTL
+(30 min default; `CODECONTAINER_SCREEN_TTL` seconds, `0` disables idle expiry)
+measures MCP tool inactivity plus active viewer connections to the screen's
+VNC/web port. A running GUI app with no MCP tool calls or viewers is still
+idle and can be reaped after TTL — call `screen_info` (or any desktop tool) to
+refresh it, or set `CODECONTAINER_SCREEN_TTL=0` to keep it. With `TTL=0`,
+screens persist until MCP process exit, LRU eviction, manual `screens stop
+<n>`, or daemon stop. Other teardown paths: LRU eviction when live screens
+exceed 32 (`CODECONTAINER_MAX_SCREENS`), MCP process exit, daemon stop, and
+`screens stop <n>`. Tool replies note when a screen is new, reclaimed or
+evicted.
+
+**OpenCode wiring.** The entrypoint registers the server as `desktop` in the
+OpenCode V2 global config under `mcp.servers.desktop`:
+
+```jsonc
+"mcp": {
+  "servers": {
+    "desktop": { "type": "local", "command": ["/usr/local/bin/desktop-mcp"] }
+  }
+}
+```
+
+It adds the entry with `opencode mcp add desktop --global --
+/usr/local/bin/desktop-mcp` only when no desktop entry exists, so comments and
+unrelated settings are preserved and an existing custom or disabled entry is
+never overwritten. Verify with `opencode mcp list` or `/mcps`; to add it by hand
+on another checkout, run that same `opencode mcp add` command. OpenCode exposes
+tools as `<server>_<tool>` (for example `desktop_screen_info`), grouped under
+the server in Code Mode. Claude Code and Codex are not installed in the image;
+if you add either, register the same stdio command (`claude mcp add --scope
+user desktop -- /usr/local/bin/desktop-mcp`, or `[mcp_servers.desktop]` with
+`command = "/usr/local/bin/desktop-mcp"` in `~/.codex/config.toml`).
+
+**Shells and session keys.** Shells start headless.
+`/etc/codecontainer/agent-shell.sh` (set as `BASH_ENV`) is sourced by
+non-interactive bash only and finds the session key in order:
+`CODECONTAINER_SESSION_KEY`, `OPENCODE_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`,
+`CODEX_THREAD_ID`, `T3_THREAD_ID` (`CODECONTAINER_AGENT` disambiguates nested
+agents). OpenCode sends the session ID in each MCP call
+(`_meta["ai.opencode/sessionID"]`), so the screen key normally matches
+`OPENCODE_SESSION_ID` in shell tools. Once a screen exists for that key in
+`/tmp/codecontainer-screens/by-key/`, matching bash shells export both its
+`DISPLAY` and, when Xauth is active, its `XAUTHORITY`
+(`spaces/<n>/Xauthority`). If the MCP process and shell have no matching key,
+the hook leaves `$DISPLAY` and `$XAUTHORITY` unset; call `screen_info` and run
+**both** exact export lines it returns (`export DISPLAY=:N` and `export
+XAUTHORITY=...`), or prefix commands with `DISPLAY=:N XAUTHORITY=/path
+app`, as the reliable path. `XAUTHORITY` is returned only when Xauth is
+active; if `xauth` is unavailable the daemon falls back to unauthenticated
+`Xvfb -ac`, logs a warning (`doctor` warns), and the reply omits `XAUTHORITY`
+(only `DISPLAY` is needed; degraded).
+
+`CODECONTAINER_DISPLAY` overrides `DISPLAY` for the shell hook only (for
+example to point shell commands at a shared `desktop` display); it does not
+supply `XAUTHORITY` and does not retarget `desktop-mcp`, which always uses
+per-session screens. `CODECONTAINER_SCREEN` is the hook's guard so `env -u
+DISPLAY` sticks.
+
+**Screens CLI and viewer.** State lives in `/tmp/codecontainer-screens`
+(override `CODECONTAINER_SCREENS_DIR`, mode 0700): `ctl.sock`, `by-key/<key>`,
+`spaces.json` and per-screen runtime dirs. `CODECONTAINER_SCREEN_TTL` (seconds,
+default 1800; `0` disables idle expiry) measures MCP tool inactivity plus
+active viewer connections to the screen's VNC/web port;
+`CODECONTAINER_MAX_SCREENS` (default 32) caps live screens with LRU eviction.
+With `TTL=0` screens persist until MCP process exit, LRU eviction, manual
+`screens stop <n>`, or daemon stop. Per-session screen browsers get distinct
+managed numeric uids/gids from the `CODECONTAINER_BROWSER_UID_BASE` range
+(default `30000`, 160 slots, valid base `1000..1999995904`); set another base
+if that range conflicts with existing accounts or processes. `doctor` checks
+that at least one slot is free.
+
+```bash
+screens list [--json]   # live screens: n, display, key, label, ports, noVNC URL, cwd
+screens view [--port N] [--token TOKEN]  # run viewer (execs screens-view)
+screens stop <n>        # stop one screen (stuck/owned); --all stops every screen
+screens daemon          # run the screens daemon in the foreground
+screens --help
+```
+
+`screens view` (execs `screens-view [--port N] [--token TOKEN]`) serves the
+picker on `0.0.0.0` and prints a reachable URL with the token in the URL
+fragment (`http://host:port/#token=...`). The token can also come from
+`CODECONTAINER_VIEW_TOKEN`; `--token` overrides it. Run the viewer in the
+background/tmux and open that **printed URL** in a Preview tab. `/` and
+`/static/*` are public and contain no secrets; the page's JS moves the
+fragment token into `sessionStorage`, strips it from the address bar, and
+calls `/spaces.json` and `/status.json` with `Authorization: Bearer <token>`
+(401 without it). No cookies are used. Framing is allowed so the T3 Preview
+pane can embed the viewer. Each live screen's noVNC URL carries its random
+per-space VNC password in the URL fragment (the same scheme as `desktop`);
+`screen_info` returns that URL. Treat viewer tokens and noVNC URLs as secrets
+and stop the viewer when done. The `desktop` CLI still provides a shared
+throwaway session for manual use (plain HTTP, random per-session password in
+the URL fragment; keep it short-lived). For shell commands on that shared
+display, set `CODECONTAINER_DISPLAY=:N` (shell hook override only; the shared
+desktop does not use Xauth; MCP tools still use per-session screens). The
+`desktop` skill covers both workflows.
+
+`doctor` is a read-only self-check (no network calls, no persistent state
+changes; its daemon `ping` is a read-only socket probe), grouped by category
+(binaries, screens, MCP (`[mcp]`), browser, media/VMAF, GPU, buildah, SSH,
+resources, env) with `PASS`/`WARN`/`FAIL` lines and a summary. It checks the X
+tools, `xauth` (and `-ac` fallback warnings), `setpriv`, the legacy `browser`
+wrapper account, per-space browser uid range/free-slot availability
+(`CODECONTAINER_BROWSER_UID_BASE`), state-dir ownership/mode, a hardened
+`spaces.json` read (no symlinks/FIFOs, owner check), daemon `ping`, the
+`BASH_ENV` hook (regular-file/symlink/owner checked), and whether
+`desktop-mcp` is registered in the OpenCode config. `doctor --json` prints
+`{checks, summary}` and it exits non-zero only when a check fails.
+
+If the desktop tools do not appear in OpenCode, check `opencode mcp list` or
+`/mcps`, confirm `mcp.servers.desktop` (or run the `opencode mcp add` command
+above), and run `doctor`; a server added after a session opened may need
+`/reload` or a fresh session, while config edits otherwise reload
+automatically. On a pre-rebuild container `/usr/local/bin/desktop-mcp` is not
+installed yet, so `opencode mcp list` can report the server failed until the
+image is rebuilt. If `$DISPLAY` or `$XAUTHORITY` is empty in a shell, call
+`screen_info` and run **both** export lines it returns; an `Authorization
+required` or `BadAccess` X error means `XAUTHORITY` is missing or from another
+screen. If `XAUTHORITY` is absent, Xauth fell back to `-ac` (see `doctor`);
+only `DISPLAY` is needed in that degraded mode. A screen reaped after idle TTL
+simply gets recreated on the next tool call; set `CODECONTAINER_SCREEN_TTL=0`
+to keep it. If per-session screen browsers fail to allocate a uid (`no free per-space
+browser uid`), check `doctor`'s browser uid range result and set
+`CODECONTAINER_BROWSER_UID_BASE` to a valid conflict-free range (default
+`30000`). If the viewer returns 401, open the exact printed URL with its
+`#token=...` fragment; API calls need `Authorization: Bearer <token>` (check
+`--token` / `CODECONTAINER_VIEW_TOKEN`).
 
 ## Releasing a container
 
@@ -573,13 +720,13 @@ SYCL toolchain, so a SYCL engine can be built on the B580 in-image).
 | Build tools | make, CMake, Ninja, Meson, autotools, protobuf                        |
 | Databases   | PostgreSQL 18, MariaDB 11, Redis 8, SQLite (run as processes)         |
 | Docs/media  | Pandoc, Typst, TeX Live, ImageMagick, ffmpeg, Graphviz                |
-| Desktop/3D  | `desktop` virtual X session (Xvfb + openbox + x11vnc + noVNC in a Preview tab); `install-3d` installs/updates Blender, OrcaSlicer, OpenSCAD and FreeCAD into `~/.local/opt` (not baked in) |
+| Desktop/3D  | `desktop-mcp` per-session agent screens + `desktop` shared throwaway X session (Xvfb + openbox + x11vnc + noVNC in a Preview tab); `screens` CLI + token-gated `screens-view` picker; `doctor` self-check; `install-3d` installs/updates Blender, OrcaSlicer, OpenSCAD and FreeCAD into `~/.local/opt` (not baked in) |
 | GPU video   | ffmpeg with vaapi/qsv/nvenc + PSNR/SSIM/XPSNR; `ffmpeg-vmaf` (libvmaf 3 built in-image) for perceptual scoring; `mediainfo`, `mkvtoolnix`, `vainfo`. Pass `/dev/dri` for hardware transcode. |
 | GPU compute | Vulkan (`mesa-vulkan-drivers` + `vulkaninfo`) for llama.cpp and other GPU inference, and Intel's Level Zero / oneAPI stack (`libze1`, `libze-intel-gpu1`, `intel-opencl-icd`, `intel-ocloc`, DPC++ + oneMKL) so SYCL engines can be built and run. Source oneAPI with `. /opt/intel/oneapi/setvars.sh`; build for Battlemage with `-DSTRATA_SYCL_AOT=bmg-g21`. |
 | Disc rips   | `discforge` — probe, interlace classification, encode, and an audit gate (VMAF/fps/tracks/interlace) for turning ARM rips into a Jellyfin library. See the `organize-rips` skill. |
 | Build/push  | `buildah` — daemonless image builds and pushes. **No docker socket, ever.** Needs `security_opt: seccomp=unconfined`. |
 | LSPs        | rust-analyzer, gopls, clangd, lua-language-server, typescript-language-server, pyright, bash/yaml/json/html/css/tailwind/dockerfile |
-| CLI         | git + delta, gh, ripgrep, fd, fzf, bat, jq, tmux, lazygit-adjacent tooling, shellcheck, shfmt, `council` (legacy cheap-review CLI; the skill drives the loop) |
+| CLI         | git + delta, gh, ripgrep, fd, fzf, bat, jq, tmux, lazygit, cloc, hyperfine, tokei, shellcheck, shfmt, `council` (legacy cheap-review CLI; the skill drives the loop) |
 
 Python is locked to venvs (`PIP_REQUIRE_VIRTUALENV=1`) — a bare `pip install`
 fails on purpose. Use `uv venv` or `python3 -m venv`.
@@ -602,7 +749,7 @@ If you pull from GHCR instead of building, the package is private by default —
 
 ```
 Dockerfile                 the image (distro apt layer + oneAPI layer, each cleaned in place)
-entrypoint.sh              clears scratch, seeds agent rules, starts the services
+entrypoint.sh              clears scratch, seeds rules/skills, wires desktop MCP, starts services
 compose.example.yaml       committed template  (copy to compose.yaml)
 compose.yaml               YOUR config - gitignored, never committed
 compose.host.yaml          optional host-networking override
@@ -610,8 +757,15 @@ Makefile                   thin wrappers over docker compose + scripts
 config/AGENTS.md           the "where you are" rules seeded into every agent
 config/gitconfig           system git defaults (identity, HTTPS cred helper)
 config/{bashrc,zshrc}      shell setup
+config/desktop/            system GTK/X11/openbox defaults + IBM Plex theme
+config/screen-viewer/      screens-view web picker assets
 bin/preview                list live dev servers as reachable URLs
-bin/desktop                throwaway virtual desktop (Xvfb + openbox + x11vnc + noVNC)
+bin/screens                per-session agent screens (daemon + CLI)
+bin/desktop-mcp            stdio MCP server driving a session's private screen
+bin/screens-view           web picker with noVNC links for live screens
+bin/agent-shell.sh         BASH_ENV hook: per-session DISPLAY lookup
+bin/doctor                 read-only self-check (no network/persistent state changes)
+bin/desktop                shared throwaway virtual desktop (Xvfb + openbox + x11vnc + noVNC)
 bin/install-3d             install/update Blender, OrcaSlicer, OpenSCAD, FreeCAD in ~/.local
 bin/agent-notes            print the agent rules
 bin/tooling                render the live toolchain into the agent rules

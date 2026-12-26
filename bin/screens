@@ -1,0 +1,2619 @@
+#!/usr/bin/env python3
+"""screens - per-session private X screens for agent sessions.
+
+Adapted from pingdotgg/t3os (MIT) `t3os-space`: one private X display per
+agent session, created on demand by the desktop MCP server. The daemon listens
+on a Unix socket in /tmp; a session holds one connection open and the daemon
+destroys its screen when that connection closes, crashes, or is killed.
+
+T3OS uses systemd user slices and Xvnc. This container has neither systemd nor
+Tailscale, so each space is an Xvfb + openbox + x11vnc + websockify/noVNC
+stack, each process started in its own session/process group. Every space has
+a per-space Xauthority cookie and VNC password. Each space gets its own
+unprivileged numeric uid/gid; the browser used by the MCP server runs as that
+per-space uid/gid with 0700 profile/home/config/cache dirs and a root-created
+0600 Xauthority copy inside a root-owned 0711 unguessable directory outside
+the 0700 state dir. On teardown we kill tracked process groups, all processes
+of the space uid, and sweep our env-marked/root-DISPLAY processes (like T3OS's
+sweep).
+
+  screens daemon          run the daemon in the foreground
+  screens list [--json]   list live screens (auto-starts the daemon)
+  screens stop <n|--all>  stop one screen or every screen
+  screens view [args...]  exec the sibling screens-view viewer
+  screens --help          show this help
+
+State lives in /tmp/codecontainer-screens (override with
+CODECONTAINER_SCREENS_DIR). The CLI auto-starts the daemon detached when the
+socket is missing or stale.
+"""
+
+import contextlib
+import fcntl
+import glob
+import grp
+import json
+import os
+import pwd
+import random
+import re
+import secrets
+import shutil
+import signal
+import socket
+import socketserver
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+from stat import S_ISDIR
+
+DIR = os.path.abspath(
+    os.path.expanduser(os.environ.get("CODECONTAINER_SCREENS_DIR") or "/tmp/codecontainer-screens")
+)
+SOCK = os.path.join(DIR, "ctl.sock")
+BY_KEY = os.path.join(DIR, "by-key")
+SPACES_ROOT = os.path.join(DIR, "spaces")
+SPACES_JSON = os.path.join(DIR, "spaces.json")
+DAEMON_LOCK_PATH = os.path.join(DIR, "daemon.lock")
+AUTOSTART_LOCK_PATH = os.path.join(DIR, ".autostart.lock")
+BROWSER_ROOT = os.path.abspath(
+    os.path.expanduser(os.environ.get("CODECONTAINER_BROWSER_DIR") or "/tmp/codecontainer-browser")
+)
+XRESOURCES_FILE = (
+    os.environ.get("CODECONTAINER_XRESOURCES") or "/etc/X11/Xresources/90-codecontainer"
+)
+NOVNC_WEB = os.environ.get("NOVNC_WEB") or "/usr/share/novnc"
+
+
+def _browser_uid_base() -> int:
+    raw = os.environ.get("CODECONTAINER_BROWSER_UID_BASE", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if 1000 <= value <= 2_000_000_000 - 4096:
+            return value
+    return 30000
+
+
+BROWSER_UID_BASE = _browser_uid_base()
+BROWSER_UID_SPAN = max(64, 4 * 40)
+
+MAX = 40
+SCREEN_SIZE = "1440x900x24"
+KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+DISPLAY_RE = re.compile(r"^:1(\d\d)$")
+AGENTS = {"claude", "codex", "opencode"}
+TMUX = "tmux: server"
+
+# Never leak session identity or agent secrets into space/app environments.
+SESSION_ENV_VARS = {
+    "CODECONTAINER_SESSION_KEY",
+    "CODECONTAINER_AGENT",
+    "CODECONTAINER_SCREEN",
+    "CODECONTAINER_DISPLAY",
+    "OPENCODE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "T3_THREAD_ID",
+    "T3OS_SCREEN",
+    "T3OS_DISPLAY",
+    "T3OS_AGENT",
+}
+SECRET_ENV_VARS = {
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "REGISTRY_AUTH_FILE",
+    "OPENCODE_PASSWORD",
+    "OPENCODE_SERVER_PASSWORD",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE",
+    "AI_AGENT",
+    "AGENT",
+    "OPENCODE_TERMINAL",
+    "T3CODE_HOME",
+    "T3CODE_NPM_LAUNCHER_PATH",
+    "T3CODE_SERVER_BROWSER_SANDBOX",
+    "T3_VERSION",
+    "ENABLE_OPENCODE_SERVER",
+    "BASE",
+    "PUBLIC_HOST",
+}
+APP_STRIP_ENV = SESSION_ENV_VARS | SECRET_ENV_VARS
+MINIMAL_RUN_ENV_ALLOW = {
+    "PATH",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "TZ",
+    "TERM",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "XAUTHORITY",
+}
+
+
+def is_secret_env_name(name: str) -> bool:
+    if name in APP_STRIP_ENV:
+        return True
+    upper = name.upper()
+    if upper in ("TOKEN", "KEY", "SECRET", "PASSWORD"):
+        return True
+    return any(
+        upper.endswith(suffix)
+        for suffix in ("_TOKEN", "_KEY", "_SECRET", "_PASSWORD")
+    )
+STACK_ALLOW_ENV = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "FONTCONFIG_PATH",
+    "FONTCONFIG_FILE",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "XDG_RUNTIME_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "DISPLAY",
+    "XAUTHORITY",
+)
+
+USAGE = """screens - per-session private X screens (Xvfb + openbox + x11vnc + noVNC)
+
+  screens daemon          run the screen daemon in the foreground
+  screens list [--json]   list live screens (auto-starts the daemon)
+  screens stop <n|--all>  stop one screen or all screens
+  screens view [args...]  open the screen viewer (execs screens-view)
+  screens --help          show this help
+
+State lives in %s (override with CODECONTAINER_SCREENS_DIR).
+Each screen listens on :100+n, VNC 127.0.0.1:5910+n (password protected), and a
+noVNC web port. novnc_url includes the per-space password fragment.
+""" % DIR
+
+
+# ------------------------------------------------------------------ small helpers
+
+
+def display_name(n: int) -> str:
+    return f":{100 + n}"
+
+
+def vnc_port(n: int) -> int:
+    return 5910 + n
+
+
+def runtime_dir(n: int) -> str:
+    return os.path.join(SPACES_ROOT, str(n))
+
+
+def x_socket_path(n: int) -> str:
+    return f"/tmp/.X11-unix/X{100 + n}"
+
+
+def x_lock_path(n: int) -> str:
+    return f"/tmp/.X{100 + n}-lock"
+
+
+def valid_key(key) -> str:
+    if isinstance(key, str) and KEY_RE.fullmatch(key):
+        return key
+    return ""
+
+
+def normalize_key(key) -> str:
+    return valid_key(key)
+
+
+def tail_log(path: str, lines: int = 4) -> str:
+    try:
+        with open(path, "r", errors="replace") as f:
+            return " | ".join(line.strip() for line in f.read().splitlines()[-lines:])
+    except OSError:
+        return ""
+
+
+def log_event(message: str) -> None:
+    """Surface daemon warnings/errors in the state-dir log and stderr.
+    Autostarted daemons have stderr on /dev/null, so the file is the durable
+    place (e.g. xauth -ac fallback warnings, teardown failures)."""
+    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} screens[{os.getpid()}]: {message}\n"
+    with contextlib.suppress(OSError):
+        with open(os.path.join(DIR, "daemon.log"), "a") as f:
+            f.write(line)
+    with contextlib.suppress(OSError):
+        sys.stderr.write(line)
+        sys.stderr.flush()
+
+
+def atomic_write_json(path: str, data) -> None:
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp, "w") as f:
+            f.write(json.dumps(data) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError, OSError):
+            os.remove(tmp)
+
+
+def ensure_state_dir(create: bool = True, path: str | None = None) -> str:
+    """Verify state dir is a real directory owned by this user (not a symlink)."""
+    path = path or DIR
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if not create:
+            raise RuntimeError(f"no {path}: the screen daemon is not running")
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        except OSError as e:
+            raise RuntimeError(f"cannot create {path}: {e}") from None
+        st = os.lstat(path)
+    if not S_ISDIR(st.st_mode):
+        raise RuntimeError(
+            f"{path} is not a directory owned by this user. Remove it: rm -rf {path}"
+        )
+    if st.st_uid != os.getuid():
+        raise RuntimeError(
+            f"{path} does not belong to this user. Remove it: rm -rf {path}"
+        )
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o700)
+    return path
+
+
+def detect_host() -> str:
+    """Like bin/desktop: PREVIEW_HOST, else source address, else hostname -I.
+    Fails clearly instead of pointing users at localhost/127.0.0.1."""
+    host = (os.environ.get("PREVIEW_HOST") or "").strip()
+    if host:
+        return host
+    try:
+        out = subprocess.run(
+            ["ip", "-4", "route", "get", "1.1.1.1"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        ).stdout
+        tokens = out.split()
+        if "src" in tokens:
+            idx = tokens.index("src")
+            if idx + 1 < len(tokens) and tokens[idx + 1]:
+                return tokens[idx + 1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        out = subprocess.run(
+            ["hostname", "-I"], capture_output=True, text=True, timeout=2
+        ).stdout.split()
+        if out and out[0]:
+            return out[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    raise RuntimeError("cannot determine a reachable host address; set PREVIEW_HOST")
+
+
+def _free_port(bind_addr: str, port: int) -> int | None:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind((bind_addr, port))
+        bound = s.getsockname()[1]
+        if port != 0 and bound != port:
+            return None
+        return bound
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def pick_web_port(exclude: set[int]) -> int | None:
+    """Free port for websockify; honours PORT_BASE/PORT_END like bin/desktop.
+    Rejects port 0 and invalid ranges instead of silently picking another port."""
+    base = os.environ.get("PORT_BASE", "").strip()
+    end = os.environ.get("PORT_END", "").strip()
+    reserved = {3773, 4096} | set(exclude) | {0}
+    if base or end:
+        if not (base.isdigit() and end.isdigit()):
+            raise RuntimeError("PORT_BASE and PORT_END must both be integer ports")
+        b, e = int(base), int(end)
+        if b < 1 or e < 1 or b > e or e > 65535:
+            raise RuntimeError(
+                "invalid PORT_BASE/PORT_END range (ports must be 1..65535 and BASE <= END)"
+            )
+        ports = [p for p in range(b, e + 1) if p not in reserved]
+        random.shuffle(ports)
+        for port in ports:
+            if _free_port("0.0.0.0", port):
+                return port
+        return None
+    for _ in range(200):
+        port = _free_port("0.0.0.0", 0)
+        if port and port > 0 and port not in reserved:
+            return port
+    return None
+
+
+def port_open(host: str, port: int, timeout: float = 0.3) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def port_listening(port: int) -> bool:
+    """True if something is already listening on 127.0.0.1:port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+    return False
+
+
+def x_socket_answers(n: int) -> bool:
+    """Whether an X server listens on /tmp/.X11-unix/X<100+n>."""
+    path = x_socket_path(n)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.3)
+            probe.connect(path)
+        return True
+    except OSError:
+        return False
+
+
+def x_lock_pid(n: int) -> int | None:
+    try:
+        with open(x_lock_path(n), "r", errors="replace") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def x_lock_owner_alive(n: int) -> bool:
+    pid = x_lock_pid(n)
+    if pid is None or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def cleanup_stale_x(n: int, force: bool = False) -> None:
+    sock = x_socket_path(n)
+    lock = x_lock_path(n)
+    if force:
+        for path in (sock, lock):
+            with contextlib.suppress(FileNotFoundError, OSError):
+                os.remove(path)
+        return
+    if os.path.exists(sock):
+        if not x_socket_answers(n) and not x_lock_owner_alive(n):
+            for path in (sock, lock):
+                with contextlib.suppress(FileNotFoundError, OSError):
+                    os.remove(path)
+    elif os.path.exists(lock) and not x_lock_owner_alive(n):
+        with contextlib.suppress(FileNotFoundError, OSError):
+            os.remove(lock)
+
+
+# ------------------------------------------------------------------ process helpers
+
+
+def proc_starttime(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/stat", errors="replace") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return fields[19]
+    except (OSError, IndexError):
+        return ""
+
+
+def proc_ppid(pid: int) -> int:
+    with open(f"/proc/{pid}/stat", errors="replace") as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return int(fields[1])
+
+
+def proc_comm(pid: int) -> str:
+    with open(f"/proc/{pid}/comm", errors="replace") as f:
+        return f.read().strip()
+
+
+def ancestor_pids(pid: int | None) -> set[int]:
+    """pid plus its parent chain, to avoid sweeping the requester itself."""
+    out: set[int] = set()
+    current = pid
+    while current and current > 1 and current not in out and len(out) < 64:
+        out.add(current)
+        try:
+            current = proc_ppid(current)
+        except (OSError, IndexError, ValueError):
+            break
+    return out
+
+
+def proc_cmdline(pid: int) -> list[str]:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        return [x.decode(errors="replace") for x in raw.split(b"\0") if x]
+    except OSError:
+        return []
+
+
+def proc_environ(pid: int) -> set[bytes]:
+    with open(f"/proc/{pid}/environ", "rb") as f:
+        return set(f.read().split(b"\0"))
+
+
+def signal_if_same(pid: int, started: str, sig: int) -> None:
+    """Signal pid only if it is still the process that started at `started`."""
+    if not started:
+        return
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return
+    try:
+        if proc_starttime(pid) == started:
+            signal.pidfd_send_signal(fd, sig)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def group_member_pids(pgid: int) -> list[int]:
+    if pgid <= 1:
+        return []
+    members = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open(f"/proc/{pid}/stat", errors="replace") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            if int(fields[2]) == pgid:
+                members.append(pid)
+        except (OSError, IndexError, ValueError):
+            continue
+    return members
+
+
+_environ_denied_warned: set[int] = set()
+_environ_warn_lock = threading.Lock()
+
+
+def _log_environ_denied(pid: int, where: str) -> None:
+    with _environ_warn_lock:
+        if pid in _environ_denied_warned:
+            return
+        _environ_denied_warned.add(pid)
+    log_event(
+        f"{where}: cannot read environ for pid {pid} (PermissionError); "
+        "relying on uid/marker-safe cleanup"
+    )
+
+
+def group_all_marked(pgid: int, space_n: int) -> bool:
+    """True only if every member of pgid carries our CODECONTAINER_SPACE marker.
+    Used after a tracked leader has exited (its PID/PGID could be reused)."""
+    members = group_member_pids(pgid)
+    if not members:
+        return False
+    marker = f"CODECONTAINER_SPACE={space_n}".encode()
+    for pid in members:
+        try:
+            if marker not in proc_environ(pid):
+                return False
+        except PermissionError:
+            _log_environ_denied(pid, "group marker check")
+            return False
+        except OSError:
+            return False
+    return True
+
+
+def on_display(
+    n: int,
+    key: str = "",
+    kept: bool = False,
+    include_internal: bool = False,
+    exclude_pids: set[int] | tuple = (),
+) -> dict[int, str]:
+    """Processes of this user with DISPLAY set to space n's display: pid -> start.
+
+    Adapted from t3os-space `on_display`. This is used for *live* space
+    teardown (and `taken`), not stale-daemon cleanup; stale cleanup matches
+    env markers only so unrelated X servers/apps are never touched.
+    """
+    want = {
+        f"DISPLAY={display_name(n)}".encode(),
+        f"DISPLAY={display_name(n)}.0".encode(),
+    }
+    mark = set()
+    if key:
+        for var in (
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "OPENCODE_SESSION_ID",
+            "T3_THREAD_ID",
+            "CODECONTAINER_SESSION_KEY",
+        ):
+            mark.add(f"{var}={key}".encode())
+    me = os.getuid()
+    self_pid = os.getpid()
+    exclude = set(exclude_pids)
+    envs: dict[int, set[bytes]] = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == self_pid or pid in exclude:
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid == me:
+                env = proc_environ(pid)
+                if not include_internal and b"CODECONTAINER_SCREENS_INTERNAL=1" in env:
+                    continue
+                envs[pid] = env
+        except OSError:
+            continue
+    found: dict[int, str] = {}
+    for pid, env in envs.items():
+        if want.isdisjoint(env):
+            continue
+        try:
+            agent = pid
+            try:
+                while agent in envs and proc_comm(agent) not in AGENTS:
+                    agent = proc_ppid(agent)
+            except OSError:
+                agent = 0
+            # Don't stop tmux, timeout, or an agent that already has this display
+            # (a nested agent has its own screen), except during `kept` checks.
+            if not kept and (
+                proc_comm(pid) in (TMUX, "timeout")
+                or not want.isdisjoint(envs.get(agent, ()))
+            ):
+                continue
+            started = proc_starttime(pid)
+            if not started:
+                continue
+            found[pid] = started
+            parent = proc_ppid(pid)
+            while (
+                mark
+                and parent in envs
+                and not mark.isdisjoint(envs.get(parent, ()))
+                and proc_comm(parent) not in AGENTS | {TMUX}
+            ):
+                grand, started_parent = proc_ppid(parent), proc_starttime(parent)
+                if proc_comm(parent) != "timeout" and started_parent:
+                    found[parent] = started_parent
+                parent = grand
+        except OSError:
+            continue
+    return found
+
+
+def sweep(
+    n: int,
+    key: str = "",
+    exclude_pids: set[int] | tuple = (),
+    include_internal: bool = False,
+    timeout: float = 2.0,
+) -> None:
+    """SIGTERM matching processes until gone or timeout, then SIGKILL twice."""
+    deadline = time.monotonic() + timeout
+    seen: dict[int, str] = {}
+    while True:
+        procs = on_display(
+            n,
+            key,
+            include_internal=include_internal,
+            exclude_pids=exclude_pids,
+        )
+        if not procs:
+            return
+        new = {p: t for p, t in procs.items() if seen.get(p) != t}
+        if new:
+            for pid, started in new.items():
+                signal_if_same(pid, started, signal.SIGTERM)
+            seen.update(new)
+        if time.monotonic() > deadline:
+            for _ in range(2):
+                for pid, started in on_display(
+                    n,
+                    key,
+                    include_internal=include_internal,
+                    exclude_pids=exclude_pids,
+                ).items():
+                    signal_if_same(pid, started, signal.SIGKILL)
+                time.sleep(0.1)
+            return
+        time.sleep(0.1)
+
+
+def marked_processes(
+    ns: set[int] | list[int], exclude_pids: set[int] | tuple = ()
+) -> dict[int, str]:
+    """Processes carrying our CODECONTAINER_SPACE=<n> env marker: pid -> start.
+    This is the only stale-cleanup match, so unrelated Xvfb/bin/desktop/manual
+    processes are never signaled."""
+    wanted = {f"CODECONTAINER_SPACE={n}".encode() for n in ns}
+    if not wanted:
+        return {}
+    exclude = set(exclude_pids)
+    self_pid = os.getpid()
+    found: dict[int, str] = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == self_pid or pid in exclude:
+            continue
+        try:
+            env = proc_environ(pid)
+            if not env.intersection(wanted):
+                continue
+            started = proc_starttime(pid)
+            if started:
+                found[pid] = started
+        except PermissionError:
+            _log_environ_denied(pid, "marked sweep")
+            continue
+        except OSError:
+            continue
+    return found
+
+
+def sweep_marked(
+    n: int,
+    exclude_pids: set[int] | tuple = (),
+    timeout: float = 1.5,
+) -> None:
+    deadline = time.monotonic() + timeout
+    seen: dict[int, str] = {}
+    while True:
+        procs = marked_processes({n}, exclude_pids=exclude_pids)
+        if not procs:
+            return
+        new = {p: t for p, t in procs.items() if seen.get(p) != t}
+        if new:
+            for pid, started in new.items():
+                signal_if_same(pid, started, signal.SIGTERM)
+            seen.update(new)
+        if time.monotonic() > deadline:
+            for _ in range(2):
+                for pid, started in marked_processes(
+                    {n}, exclude_pids=exclude_pids
+                ).items():
+                    signal_if_same(pid, started, signal.SIGKILL)
+                time.sleep(0.1)
+            return
+        time.sleep(0.1)
+
+
+# ------------------------------------------------------------------ environment helpers
+
+
+def clean_env() -> dict:
+    env = {}
+    for key in STACK_ALLOW_ENV:
+        if key in os.environ and key not in ("DISPLAY", "XAUTHORITY"):
+            env[key] = os.environ[key]
+    return env
+
+
+def stack_env(space: "Space", display: str | None = None) -> dict:
+    env = clean_env()
+    if display:
+        env["DISPLAY"] = display
+    if space.use_xauth and space.xauthority:
+        env["XAUTHORITY"] = space.xauthority
+    env["CODECONTAINER_SCREENS_INTERNAL"] = "1"
+    env["CODECONTAINER_SPACE"] = str(space.n)
+    env["CODECONTAINER_SCREENS_DIR"] = DIR
+    return env
+
+
+def app_env(space: "Space") -> dict:
+    env = {}
+    for key, value in os.environ.items():
+        if is_secret_env_name(key):
+            continue
+        if key in (
+            "DISPLAY",
+            "XAUTHORITY",
+            "CODECONTAINER_SCREENS_INTERNAL",
+            "CODECONTAINER_SPACE",
+            "CODECONTAINER_SCREENS_DIR",
+        ):
+            continue
+        env[key] = value
+    env["DISPLAY"] = space.display
+    if space.use_xauth and space.xauthority:
+        env["XAUTHORITY"] = space.xauthority
+    env["CODECONTAINER_SPACE"] = str(space.n)
+    env["CODECONTAINER_SCREENS_DIR"] = DIR
+    return env
+
+
+# ------------------------------------------------------------------ browser profile helpers
+
+BROWSER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def expected_root_uid() -> int:
+    return 0 if os.geteuid() == 0 else os.getuid()
+
+
+def is_managed_browser_uid(uid) -> bool:
+    return (
+        isinstance(uid, int)
+        and BROWSER_UID_BASE <= uid < BROWSER_UID_BASE + BROWSER_UID_SPAN
+    )
+
+
+def uid_account_conflict(uid: int) -> bool:
+    try:
+        pwd.getpwuid(uid)
+        return True
+    except (KeyError, OverflowError):
+        pass
+    try:
+        grp.getgrgid(uid)
+        return True
+    except (KeyError, OverflowError):
+        pass
+    return False
+
+
+def lstat_regular(path: str):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    return st
+
+
+def pids_for_uid(uid: int) -> list[int]:
+    """Non-zombie processes whose real/effective/saved/fs uid matches uid.
+    /proc/<pid>/status is world-readable, so this works for unprivileged
+    per-space browser uids without reading /proc/<pid>/environ. Zombies (State
+    Z/X) are skipped so unreaped zombies cannot block uid release/cleanup."""
+    if not isinstance(uid, int) or uid <= 0:
+        return []
+    out = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        matched = False
+        dead = False
+        try:
+            with open(f"/proc/{pid}/status", "r", errors="replace") as f:
+                for line in f:
+                    if line.startswith("State:"):
+                        state = line.split(":", 1)[1].strip()[:1]
+                        if state in ("Z", "X"):
+                            dead = True
+                    elif line.startswith("Uid:"):
+                        vals = [int(x) for x in line.split()[1:5]]
+                        matched = uid in vals
+            if matched and not dead:
+                out.append(pid)
+        except (OSError, ValueError, IndexError):
+            try:
+                if os.stat(f"/proc/{pid}").st_uid == uid:
+                    with open(f"/proc/{pid}/stat", "r", errors="replace") as f:
+                        fields = f.read().rsplit(")", 1)[1].split()
+                    if fields[0] not in ("Z", "X"):
+                        out.append(pid)
+            except (OSError, IndexError):
+                pass
+    return out
+
+
+def wait_uid_empty(uid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not pids_for_uid(uid):
+            return True
+        time.sleep(0.05)
+    return not pids_for_uid(uid)
+
+
+def signal_uid(uid: int, sig: int) -> None:
+    for pid in pids_for_uid(uid):
+        started = proc_starttime(pid)
+        if started:
+            signal_if_same(pid, started, sig)
+
+
+def kill_uid_processes(uid: int, timeout: float = 1.8) -> bool:
+    """Kill every process owned by a per-space browser uid (including crashpad
+    helpers in separate process groups). Returns True when none remain."""
+    if not is_managed_browser_uid(uid):
+        log_event(f"refusing to kill non-managed uid {uid!r}")
+        return False
+    if not pids_for_uid(uid):
+        return True
+    signal_uid(uid, signal.SIGTERM)
+    if wait_uid_empty(uid, min(0.6, timeout / 2)):
+        return True
+    for _ in range(3):
+        signal_uid(uid, signal.SIGKILL)
+        if wait_uid_empty(uid, 0.25):
+            return True
+    remaining = pids_for_uid(uid)
+    if remaining:
+        log_event(f"browser uid {uid} still has processes after SIGKILL: {remaining}")
+    return not remaining
+
+
+def open_browser_root_fd(create: bool = True) -> int | None:
+    """Open BROWSER_ROOT as trusted root state, refusing symlinks/wrong owners.
+    Race-safe: concurrent mkdir EEXIST is retried; a root-owned directory found
+    with mode 0700 is repaired via fchmod(0711) instead of wedging creation.
+    Created mode 0711: unprivileged browser uids can traverse to their
+    unguessable per-space directory but cannot list/create entries here."""
+    expected = expected_root_uid()
+    for _ in range(20):
+        try:
+            st = os.lstat(BROWSER_ROOT)
+        except FileNotFoundError:
+            if not create:
+                return None
+            try:
+                os.mkdir(BROWSER_ROOT, 0o711)
+            except FileExistsError:
+                continue
+            continue  # re-lstat/open the just-created dir
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(
+                f"{BROWSER_ROOT} is not a real directory (symlink/non-directory refused)"
+            )
+        if st.st_uid != expected:
+            raise RuntimeError(
+                f"{BROWSER_ROOT} is owned by uid {st.st_uid}, expected {expected}"
+            )
+        try:
+            fd = os.open(
+                BROWSER_ROOT,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            )
+        except (FileNotFoundError, OSError) as e:
+            if isinstance(e, FileNotFoundError) and create:
+                continue
+            raise RuntimeError(f"cannot open {BROWSER_ROOT} safely: {e}") from None
+        try:
+            fst = os.fstat(fd)
+            if (
+                not stat.S_ISDIR(fst.st_mode)
+                or fst.st_uid != expected
+                or fst.st_dev != st.st_dev
+                or fst.st_ino != st.st_ino
+            ):
+                raise RuntimeError(f"{BROWSER_ROOT} changed while validating")
+            # Root-owned dir: repair acceptable 0700 leftovers to 0711. This
+            # is safe (only root can modify root-owned dirs) and avoids a
+            # created/mode race when concurrent creates open it before chmod.
+            if stat.S_IMODE(fst.st_mode) != 0o711:
+                os.fchmod(fd, 0o711)
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+    raise RuntimeError(f"could not create/open {BROWSER_ROOT} (concurrent churn)")
+
+
+def _safe_remove_entry(parent_fd: int, name: str) -> None:
+    """Remove one directory entry without following symlinks (fd based)."""
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        child_fd = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=parent_fd,
+        )
+        try:
+            entries = list(os.scandir(child_fd))
+            for entry in entries:
+                _safe_remove_entry(child_fd, entry.name)
+        finally:
+            os.close(child_fd)
+        os.rmdir(name, dir_fd=parent_fd)
+    else:
+        os.unlink(name, dir_fd=parent_fd)
+
+
+def remove_browser_by_name(name: str) -> bool:
+    if not BROWSER_ID_RE.fullmatch(name or ""):
+        log_event(f"refusing unsafe browser dir name {name!r}")
+        return False
+    try:
+        root_fd = open_browser_root_fd(create=False)
+    except Exception as e:
+        log_event(f"refusing browser cleanup: {e}")
+        return False
+    if root_fd is None:
+        return True  # BROWSER_ROOT absent -> dir already gone
+    try:
+        try:
+            os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        _safe_remove_entry(root_fd, name)
+        try:
+            os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        log_event(f"browser dir cleanup {name}: entry still present after removal")
+        return False
+    except FileNotFoundError:
+        return True
+    except Exception as e:
+        log_event(f"browser dir cleanup {name} failed: {type(e).__name__}: {e}")
+        return False
+    finally:
+        os.close(root_fd)
+
+
+def remove_browser_dir(space: "Space") -> bool:
+    return remove_browser_by_name(space.browser_id)
+
+
+def _create_owned_dir_at(parent_fd: int, name: str, uid: int, gid: int) -> None:
+    os.mkdir(name, 0o700, dir_fd=parent_fd)
+    fd = os.open(
+        name,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        dir_fd=parent_fd,
+    )
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISDIR(fst.st_mode):
+            raise RuntimeError(f"browser entry {name} is not a directory")
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def _write_root_file_at(
+    parent_fd: int,
+    name: str,
+    data: bytes,
+    mode: int,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> None:
+    """Create a regular file under a root-owned directory without following
+    symlinks; optionally fchown it to the per-space browser uid."""
+    fd = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        mode,
+        dir_fd=parent_fd,
+    )
+    try:
+        if uid is not None:
+            os.fchown(fd, uid, gid if gid is not None else uid)
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    except Exception:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=parent_fd)
+        raise
+    else:
+        os.close(fd)
+
+
+def prepare_browser_dir(space: "Space") -> None:
+    """Create the unguessable per-space browser dir as root-owned 0711 state.
+    Only the profile/home/config/cache directory entries are handed to the
+    space's unique unprivileged browser uid (created fresh, fchown via fds,
+    never recursively chowned). Xauthority is a root-created 0600 file owned by
+    that per-space uid inside the non-browser-writable root-owned token dir."""
+    root_fd = open_browser_root_fd(create=True)
+    if root_fd is None:
+        raise RuntimeError(f"cannot create {BROWSER_ROOT}")
+    token_fd = None
+    created = False
+    try:
+        os.mkdir(space.browser_id, 0o711, dir_fd=root_fd)
+        created = True
+        token_fd = os.open(
+            space.browser_id,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=root_fd,
+        )
+        fst = os.fstat(token_fd)
+        if not stat.S_ISDIR(fst.st_mode) or fst.st_uid != expected_root_uid():
+            raise RuntimeError(f"browser dir for space {space.n} is not root-owned")
+        os.fchmod(token_fd, 0o711)
+        for sub in ("home", "config", "cache", "profile"):
+            _create_owned_dir_at(
+                token_fd, sub, space.browser_uid, space.browser_gid
+            )
+        if space.use_xauth:
+            src_st = lstat_regular(space.xauthority)
+            if src_st is None or src_st.st_uid != expected_root_uid():
+                raise RuntimeError(
+                    f"runtime Xauthority for space {space.n} is missing/not a root-owned file"
+                )
+            src_fd = os.open(
+                space.xauthority, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+            )
+            fd_owned = True
+            try:
+                src_file = os.fdopen(src_fd, "rb")
+                fd_owned = False
+                with src_file as src:
+                    auth_data = src.read()
+            finally:
+                if fd_owned:
+                    with contextlib.suppress(OSError):
+                        os.close(src_fd)
+            _write_root_file_at(
+                token_fd,
+                "Xauthority",
+                auth_data,
+                0o600,
+                uid=space.browser_uid,
+                gid=space.browser_gid,
+            )
+    except Exception:
+        if token_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(token_fd)
+            token_fd = None
+        if created:
+            with contextlib.suppress(Exception):
+                remove_browser_by_name(space.browser_id)
+        raise
+    finally:
+        if token_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(token_fd)
+        with contextlib.suppress(OSError):
+            os.close(root_fd)
+
+
+def write_by_key(key: str, display: str) -> None:
+    os.makedirs(BY_KEY, mode=0o700, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(BY_KEY, 0o700)
+    tmp = os.path.join(BY_KEY, f".{key}.{os.getpid()}.{threading.get_ident()}")
+    try:
+        with open(tmp, "w") as f:
+            f.write(display + "\n")
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, os.path.join(BY_KEY, key))
+    finally:
+        with contextlib.suppress(FileNotFoundError, OSError):
+            os.remove(tmp)
+
+
+def remove_by_key(key: str, display: str) -> None:
+    if not key:
+        return
+    path = os.path.join(BY_KEY, key)
+    with contextlib.suppress(FileNotFoundError, OSError):
+        with open(path, "r") as f:
+            if f.read().strip() == display:
+                os.remove(path)
+
+
+def remove_runtime_dir(n: int) -> None:
+    path = runtime_dir(n)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        for _ in range(3):
+            shutil.rmtree(path, ignore_errors=True)
+            if not os.path.exists(path):
+                return
+            time.sleep(0.05)
+    else:
+        os.unlink(path)
+
+
+# ------------------------------------------------------------------ space lifecycle
+
+
+def proc_exit_text(entry: dict) -> str:
+    proc = entry.get("proc")
+    rc = proc.poll() if proc is not None else None
+    tail = tail_log(entry.get("log", ""))
+    parts = []
+    if rc is not None:
+        parts.append(f"exit code {rc}")
+    if tail:
+        parts.append(tail)
+    return ("; ".join(parts)) or "no output"
+
+
+class Space:
+    def __init__(
+        self, n, key, label, cwd, conn, creator_pid, web_port, host, browser_uid, browser_gid
+    ):
+        self.n = n
+        self.display = display_name(n)
+        self.key = key
+        self.label = label
+        self.cwd = cwd
+        self.conn = conn
+        self.creator_pid = creator_pid
+        self.creator_chain = ancestor_pids(creator_pid)
+        self.vnc_port = vnc_port(n)
+        self.vnc_password = secrets.token_urlsafe(6)  # 8 URL-safe chars (VNC max)
+        self.runtime = runtime_dir(n)
+        self.vnc_pass_path = os.path.join(self.runtime, "vnc.pass")
+        self.host = host
+        self.web_port = web_port
+        self.browser_uid = browser_uid
+        self.browser_gid = browser_gid
+        self.use_xauth = False
+        self.xauthority = os.path.join(self.runtime, "Xauthority")
+        self.browser_id = secrets.token_hex(16)
+        self.browser_dir = os.path.join(BROWSER_ROOT, self.browser_id)
+        self.browser_profile = os.path.join(self.browser_dir, "profile")
+        self.browser_home = os.path.join(self.browser_dir, "home")
+        self.browser_config = os.path.join(self.browser_dir, "config")
+        self.browser_cache = os.path.join(self.browser_dir, "cache")
+        self.browser_xauthority = os.path.join(self.browser_dir, "Xauthority")
+        self.since = int(time.time())
+        self.procs: list[dict] = []
+        self.procs_lock = threading.Lock()
+        self.closing = False
+        self.refresh_url()
+
+    def refresh_url(self) -> None:
+        self.novnc_url = (
+            f"http://{self.host}:{self.web_port}/vnc.html?autoconnect=true"
+            f"&resize=scale#password={self.vnc_password}"
+        )
+
+    def public(self) -> dict:
+        return {
+            "n": self.n,
+            "display": self.display,
+            "key": self.key,
+            "label": self.label,
+            "vnc_port": self.vnc_port,
+            "web_port": self.web_port,
+            "novnc_url": self.novnc_url,
+            "since": self.since,
+            "cwd": self.cwd,
+        }
+
+    def create_reply(self) -> dict:
+        # Extra internal fields are only in the create reply, not spaces.json.
+        reply = self.public()
+        reply["browser_dir"] = self.browser_dir
+        reply["browser_profile"] = self.browser_profile
+        reply["browser_home"] = self.browser_home
+        reply["browser_config"] = self.browser_config
+        reply["browser_cache"] = self.browser_cache
+        reply["browser_xauthority"] = (
+            self.browser_xauthority
+            if self.use_xauth
+            and lstat_regular(self.browser_xauthority) is not None
+            else ""
+        )
+        reply["xauthority"] = self.xauthority if self.use_xauth else ""
+        reply["browser_uid"] = self.browser_uid
+        reply["browser_gid"] = self.browser_gid
+        return reply
+
+    def add_proc(self, entry: dict) -> None:
+        with self.procs_lock:
+            self.procs.append(entry)
+
+    def remove_proc(self, entry: dict) -> None:
+        with self.procs_lock:
+            with contextlib.suppress(ValueError):
+                self.procs.remove(entry)
+
+    def snapshot_procs(self) -> list[dict]:
+        with self.procs_lock:
+            return list(self.procs)
+
+    def save_state(self) -> None:
+        procs = self.snapshot_procs()
+        data = {
+            "n": self.n,
+            "display": self.display,
+            "key": self.key,
+            "browser_id": self.browser_id,
+            "browser_uid": self.browser_uid,
+            "browser_gid": self.browser_gid,
+            "browser_dir": self.browser_dir,
+            "xauthority": self.xauthority if self.use_xauth else "",
+            "procs": [
+                {
+                    "pid": p["pid"],
+                    "pgid": p.get("pgid", p["pid"]),
+                    "start": p.get("start", ""),
+                    "kind": p.get("kind", ""),
+                }
+                for p in procs
+            ],
+        }
+        try:
+            atomic_write_json(os.path.join(self.runtime, "state.json"), data)
+        except OSError:
+            pass
+
+
+def wait_port_ready(port: int, entry: dict, timeout: float = 8.0) -> bool:
+    """True only if the spawned process is still alive and listening."""
+    deadline = time.monotonic() + timeout
+    proc = entry.get("proc")
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False  # exited: never accept another listener on this port
+        if port_open("127.0.0.1", port, 0.2):
+            return proc is None or proc.poll() is None
+        time.sleep(0.1)
+    if proc is not None and proc.poll() is not None:
+        return False
+    return port_open("127.0.0.1", port, 0.2)
+
+
+def wait_x_ready(space: Space, entry: dict, timeout: float = 8.0) -> bool:
+    deadline = time.monotonic() + timeout
+    proc = entry.get("proc")
+    env = stack_env(space, space.display)
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
+        if os.path.exists(x_socket_path(space.n)):
+            try:
+                probe = subprocess.run(
+                    ["xdpyinfo", "-display", space.display],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1,
+                )
+                if probe.returncode == 0:
+                    return True
+            except FileNotFoundError:
+                return True
+            except subprocess.SubprocessError:
+                pass
+        time.sleep(0.1)
+    return False
+
+
+def wait_openbox_ready(space: Space, entry: dict, timeout: float = 4.0) -> None:
+    deadline = time.monotonic() + timeout
+    proc = entry.get("proc")
+    env = stack_env(space, space.display)
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"openbox exited during startup on {space.display} "
+                f"({proc_exit_text(entry)})"
+            )
+        try:
+            probe = subprocess.run(
+                ["xprop", "-root", "_NET_CLIENT_LIST"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=1,
+            )
+            if probe.returncode == 0 and "window id" in probe.stdout:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        time.sleep(0.1)
+    raise RuntimeError(
+        f"openbox did not provide _NET_CLIENT_LIST within {timeout:g}s on "
+        f"{space.display} ({proc_exit_text(entry)})"
+    )
+
+
+def spawn_stack(space: Space, kind: str, argv: list[str], display: str | None, log: str) -> dict:
+    log_path = os.path.join(space.runtime, log)
+    log_f = open(log_path, "ab")
+    try:
+        proc = subprocess.Popen(
+            argv,
+            env=stack_env(space, display),
+            cwd=space.runtime,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        log_f.close()
+    entry = {
+        "kind": kind,
+        "pid": proc.pid,
+        "pgid": proc.pid,
+        "start": proc_starttime(proc.pid),
+        "proc": proc,
+        "log": log_path,
+    }
+    with space.procs_lock:
+        if space.closing:
+            raise RuntimeError("space is shutting down")
+        space.procs.append(entry)
+    threading.Thread(target=proc.wait, daemon=True).start()
+    space.save_state()
+    return entry
+
+
+def entry_alive(entry: dict) -> bool:
+    proc = entry.get("proc")
+    if proc is not None:
+        return proc.poll() is None
+    started = entry.get("start", "")
+    return bool(started) and proc_starttime(entry.get("pid", -1)) == started
+
+
+def signal_entry(entry: dict, sig: int, space_n: int | None = None) -> None:
+    pid = entry.get("pid")
+    if not pid:
+        return
+    started = str(entry.get("start") or "")
+    if not started:
+        # Never killpg from state with a missing leader start time.
+        return
+    current = proc_starttime(pid)
+    pgid = entry.get("pgid", pid)
+    if current == started:
+        # Verified live leader: the process group belongs to this tracked
+        # session. Signal the leader via pidfd and the whole group (this also
+        # reaches browser-uid children in the same tracked group).
+        signal_if_same(pid, started, sig)
+        if pgid > 1:
+            try:
+                os.killpg(pgid, sig)
+            except OSError:
+                pass
+        return
+    if current:
+        return  # PID reused by an unrelated process: don't touch it or its group
+    # Leader has exited: only kill the remaining group if every member carries
+    # our env marker (guards against PGID reuse by an unrelated process).
+    if space_n is not None and group_all_marked(pgid, space_n):
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            pass
+
+
+def signal_entries(entries: list[dict], sig: int, space_n: int | None = None) -> None:
+    for entry in entries:
+        signal_entry(entry, sig, space_n=space_n)
+
+
+def wait_entries_dead(entries: list[dict], timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not any(entry_alive(e) for e in entries):
+            return
+        time.sleep(0.05)
+
+
+def stop_space_processes(space: Space) -> None:
+    procs = space.snapshot_procs()
+    apps = [p for p in procs if p.get("kind") == "app"]
+    stack = [p for p in procs if p.get("kind") != "app"]
+    if apps:
+        try:
+            signal_entries(apps, signal.SIGTERM, space.n)
+            wait_entries_dead(apps, 0.5)
+            signal_entries(apps, signal.SIGKILL, space.n)
+            time.sleep(0.1)
+        except Exception as e:
+            log_event(f"space {space.n}: stopping app processes failed: {type(e).__name__}: {e}")
+    if stack:
+        # Stop front-ends before the X server.
+        ordered = list(reversed(stack))
+        try:
+            signal_entries(ordered, signal.SIGTERM, space.n)
+            wait_entries_dead(ordered, 0.8)
+            signal_entries(ordered, signal.SIGKILL, space.n)
+            wait_entries_dead(ordered, 0.2)
+        except Exception as e:
+            log_event(f"space {space.n}: stopping stack processes failed: {type(e).__name__}: {e}")
+
+
+class Spaces:
+    def __init__(self) -> None:
+        self.live: dict[int, Space] = {}
+        self.busy: set[int] = set()
+        self.destroying: set[int] = set()
+        self.used_web_ports: set[int] = set()
+        self.used_browser_uids: set[int] = set()
+        self.lock = threading.Lock()
+
+    def snapshot_locked(self) -> list[dict]:
+        return [self.live[n].public() for n in sorted(self.live)]
+
+    def save_locked(self) -> None:
+        try:
+            atomic_write_json(SPACES_JSON, self.snapshot_locked())
+        except OSError:
+            pass
+
+    def list_public(self) -> list[dict]:
+        with self.lock:
+            return self.snapshot_locked()
+
+    def _allocate_browser_uid_locked(self, n: int) -> int:
+        preferred = BROWSER_UID_BASE + n
+        candidates = [preferred]
+        candidates.extend(
+            BROWSER_UID_BASE + i
+            for i in range(1, BROWSER_UID_SPAN)
+            if BROWSER_UID_BASE + i != preferred
+        )
+        for uid in candidates:
+            if not is_managed_browser_uid(uid):
+                continue
+            if uid in self.used_browser_uids:
+                continue
+            if uid_account_conflict(uid):
+                continue
+            if pids_for_uid(uid):
+                # Never share a uid with an unrelated/live process.
+                continue
+            self.used_browser_uids.add(uid)
+            return uid
+        raise RuntimeError(
+            "no free per-space browser uid in "
+            f"{BROWSER_UID_BASE}..{BROWSER_UID_BASE + BROWSER_UID_SPAN - 1}"
+        )
+
+    def release_browser_uid(self, space: Space) -> None:
+        uid = getattr(space, "browser_uid", None)
+        if uid is None:
+            return
+        remaining = pids_for_uid(uid)
+        if remaining:
+            log_event(
+                f"space {space.n}: browser uid {uid} still has processes {remaining}; "
+                "keeping uid reserved"
+            )
+            return
+        browser_dir = getattr(space, "browser_dir", None)
+        if browser_dir:
+            try:
+                os.lstat(browser_dir)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                log_event(
+                    f"space {space.n}: cannot verify browser dir removal for uid {uid}: "
+                    f"{e}; keeping uid reserved"
+                )
+                return
+            else:
+                log_event(
+                    f"space {space.n}: browser dir {browser_dir} still exists; "
+                    f"keeping uid {uid} reserved"
+                )
+                return
+        with self.lock:
+            self.used_browser_uids.discard(uid)
+
+    def _reserve_web_port_locked(self) -> int:
+        exclude = (
+            {vnc_port(i) for i in range(1, MAX + 1)}
+            | set(self.used_web_ports)
+            | {3773, 4096}
+        )
+        port = pick_web_port(exclude)
+        if port is None:
+            raise RuntimeError("no free web port (check PORT_BASE/PORT_END)")
+        self.used_web_ports.add(port)
+        return port
+
+    def replace_web_port(self, space: Space) -> int:
+        with self.lock:
+            old = space.web_port
+            # old stays in used_web_ports so the replacement cannot pick the
+            # same colliding port.
+            new = self._reserve_web_port_locked()
+            self.used_web_ports.discard(old)
+            space.web_port = new
+            space.refresh_url()
+            return new
+
+    def taken(self, n: int) -> bool:
+        """Pure availability check: never mutates directories/files and skips
+        numbers that are live, being created, or still tearing down. Stale
+        cleanup happens only after create reserves an available number."""
+        if n in self.live or n in self.busy or n in self.destroying:
+            return True
+        if port_listening(vnc_port(n)):
+            return True
+        sock = x_socket_path(n)
+        if os.path.exists(sock):
+            if x_socket_answers(n) or x_lock_owner_alive(n):
+                return True
+        elif os.path.exists(x_lock_path(n)):
+            if x_lock_owner_alive(n):
+                return True
+        try:
+            if on_display(
+                n,
+                kept=True,
+                include_internal=True,
+                exclude_pids=(os.getpid(),),
+            ):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def prepare_reserved_number(self, n: int) -> None:
+        """Clean stale X socket/lock and runtime dir for a number this create
+        just reserved (never called by taken()/for unreserved numbers)."""
+        sock = x_socket_path(n)
+        if os.path.exists(sock):
+            if x_socket_answers(n) or x_lock_owner_alive(n):
+                raise RuntimeError(f"display {display_name(n)} became busy")
+            cleanup_stale_x(n, force=False)
+        elif os.path.exists(x_lock_path(n)):
+            if x_lock_owner_alive(n):
+                raise RuntimeError(f"display {display_name(n)} became busy")
+            cleanup_stale_x(n, force=False)
+        if os.path.exists(x_socket_path(n)) and not x_socket_answers(n):
+            cleanup_stale_x(n, force=False)
+        runtime = runtime_dir(n)
+        try:
+            st = os.lstat(runtime)
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            shutil.rmtree(runtime, ignore_errors=True)
+            if os.path.exists(runtime):
+                raise RuntimeError(f"cannot clean stale runtime dir {runtime}")
+        else:
+            os.unlink(runtime)
+
+    def create(self, label: str, key: str, cwd: str, conn, creator_pid: int | None) -> Space:
+        n = None
+        web_port = None
+        space = None
+        published = False
+        browser_uid = None
+        try:
+            with self.lock:
+                n = next(
+                    (x for x in range(1, MAX + 1) if not self.taken(x)),
+                    None,
+                )
+                if n is None:
+                    raise RuntimeError(f"all {MAX} screens are in use")
+                browser_uid = self._allocate_browser_uid_locked(n)
+                self.busy.add(n)
+            self.prepare_reserved_number(n)
+            host = detect_host()
+            with self.lock:
+                web_port = self._reserve_web_port_locked()
+            runtime = runtime_dir(n)
+            os.makedirs(runtime, mode=0o700, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(runtime, 0o700)
+            space = Space(
+                n,
+                key,
+                label,
+                cwd,
+                conn,
+                creator_pid,
+                web_port,
+                host,
+                browser_uid,
+                browser_uid,
+            )
+            space.save_state()
+            self.start(space)
+            with self.lock:
+                if key:
+                    write_by_key(key, space.display)
+                self.live[n] = space
+                self.busy.discard(n)
+                self.save_locked()
+                published = True
+            return space
+        except Exception:
+            try:
+                if published and space is not None and n is not None:
+                    with self.lock:
+                        self.live.pop(n, None)
+                        self.destroying.add(n)
+                        self.save_locked()
+                if space is not None:
+                    self._teardown(space)
+                else:
+                    if web_port is not None:
+                        with self.lock:
+                            self.used_web_ports.discard(web_port)
+                    if browser_uid is not None:
+                        with self.lock:
+                            self.used_browser_uids.discard(browser_uid)
+            except Exception as te:
+                log_event(
+                    f"space {n}: create rollback failed: {type(te).__name__}: {te}"
+                )
+            finally:
+                if n is not None:
+                    with self.lock:
+                        self.busy.discard(n)
+                        self.destroying.discard(n)
+                        self.save_locked()
+            raise
+
+    def setup_xauth(self, space: Space) -> None:
+        xauth = shutil.which("xauth")
+        warning = None
+        if xauth:
+            cookie = secrets.token_hex(16)
+            try:
+                res = subprocess.run(
+                    [
+                        xauth,
+                        "-f",
+                        space.xauthority,
+                        "add",
+                        space.display,
+                        ".",
+                        cookie,
+                    ],
+                    env=clean_env(),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                xstat = lstat_regular(space.xauthority) if res.returncode == 0 else None
+                if xstat is not None and xstat.st_uid == expected_root_uid() and xstat.st_size > 0:
+                    with contextlib.suppress(OSError):
+                        os.chmod(space.xauthority, 0o600)
+                    space.use_xauth = True
+                    return
+                warning = (
+                    f"xauth failed (rc {res.returncode}): "
+                    f"{(res.stderr or res.stdout).strip()}; falling back to Xvfb -ac"
+                )
+            except (OSError, subprocess.SubprocessError) as e:
+                warning = f"xauth failed ({e}); falling back to Xvfb -ac"
+            with contextlib.suppress(FileNotFoundError, OSError):
+                os.remove(space.xauthority)
+        else:
+            warning = "xauth not found on PATH; falling back to Xvfb -ac"
+        space.use_xauth = False
+        log_event(f"space {space.n}: {warning}")
+        try:
+            with open(os.path.join(space.runtime, "xvfb.log"), "a") as f:
+                f.write(f"[screens] {warning}\n")
+        except OSError:
+            pass
+
+    def start(self, space: Space) -> None:
+        self.setup_xauth(space)
+        prepare_browser_dir(space)
+
+        # Xvfb: no TCP listener; Xauthority cookie unless xauth is unavailable.
+        xvfb_args = [
+            "Xvfb",
+            space.display,
+            "-screen",
+            "0",
+            SCREEN_SIZE,
+            "-nolisten",
+            "tcp",
+            "-noreset",
+        ]
+        if space.use_xauth:
+            xvfb_args += ["-auth", space.xauthority]
+        else:
+            xvfb_args.append("-ac")
+        xvfb = spawn_stack(space, "Xvfb", xvfb_args, None, "xvfb.log")
+        if not wait_x_ready(space, xvfb):
+            raise RuntimeError(
+                f"Xvfb did not start on {space.display} ({proc_exit_text(xvfb)})"
+            )
+
+        # Optional X resources (xterm fonts/colors); best effort.
+        xrdb = shutil.which("xrdb")
+        if xrdb and os.path.isfile(XRESOURCES_FILE):
+            try:
+                subprocess.run(
+                    [xrdb, "-merge", XRESOURCES_FILE],
+                    env=stack_env(space, space.display),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        openbox = spawn_stack(space, "openbox", ["openbox"], space.display, "openbox.log")
+        wait_openbox_ready(space, openbox)
+
+        # Password-protected loopback VNC; websockify exposes noVNC.
+        try:
+            with open(space.vnc_pass_path, "w") as f:
+                f.write(space.vnc_password + "\n")
+            os.chmod(space.vnc_pass_path, 0o600)
+        except OSError as e:
+            raise RuntimeError(f"cannot write VNC password file: {e}") from None
+        x11vnc_args = [
+            "x11vnc",
+            "-display",
+            space.display,
+            "-localhost",
+            "-noipv6",
+            "-rfbport",
+            str(space.vnc_port),
+            "-passwdfile",
+            space.vnc_pass_path,
+            "-forever",
+            "-shared",
+            "-quiet",
+        ]
+        if space.use_xauth:
+            x11vnc_args += ["-auth", space.xauthority]
+        x11vnc = spawn_stack(space, "x11vnc", x11vnc_args, None, "x11vnc.log")
+        if not wait_port_ready(space.vnc_port, x11vnc, 8.0):
+            raise RuntimeError(
+                f"x11vnc did not listen on 127.0.0.1:{space.vnc_port} "
+                f"({proc_exit_text(x11vnc)})"
+            )
+
+        if not os.path.isfile(os.path.join(NOVNC_WEB, "vnc.html")):
+            raise RuntimeError(f"noVNC web root not found at {NOVNC_WEB}")
+        attempts = 0
+        while True:
+            attempts += 1
+            log_name = "websockify.log" if attempts == 1 else f"websockify-{attempts}.log"
+            websockify = spawn_stack(
+                space,
+                "websockify",
+                [
+                    "websockify",
+                    "--web",
+                    NOVNC_WEB,
+                    f"0.0.0.0:{space.web_port}",
+                    f"127.0.0.1:{space.vnc_port}",
+                ],
+                None,
+                log_name,
+            )
+            if wait_port_ready(space.web_port, websockify, 8.0):
+                break
+            text = proc_exit_text(websockify)
+            lowered = text.lower()
+            collision = (
+                "address already in use" in lowered
+                or "errno 98" in lowered
+                or "eaddrinuse" in lowered
+            )
+            space.remove_proc(websockify)
+            space.save_state()
+            if collision and attempts < 4:
+                self.replace_web_port(space)
+                continue
+            raise RuntimeError(
+                f"websockify did not listen on port {space.web_port} ({text})"
+            )
+        space.save_state()
+
+    def run_in_space(
+        self,
+        space: Space,
+        argv: list,
+        cwd: str | None,
+        env_extra: dict | None = None,
+        minimal_env: bool = False,
+    ) -> int:
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or not all(isinstance(a, str) and a for a in argv)
+        ):
+            raise ValueError("argv must be a non-empty list of strings")
+        if cwd is not None and not isinstance(cwd, str):
+            raise ValueError("cwd must be a string")
+        if not cwd:
+            cwd = space.cwd if space.cwd and os.path.isdir(space.cwd) else None
+        if cwd is not None and not os.path.isdir(cwd):
+            raise ValueError(f"cwd does not exist: {cwd}")
+        if minimal_env:
+            # Strict minimal base; callers (open_url) supply the full allowlist
+            # through env_extra (HOME/XDG_*/LANG/LC_*/TZ/USER/LOGNAME/XAUTHORITY).
+            env = {"PATH": os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"}
+        else:
+            env = app_env(space)
+        if env_extra is not None:
+            if not isinstance(env_extra, dict):
+                raise ValueError("env must be a JSON object of strings")
+            for k, v in env_extra.items():
+                if not isinstance(k, str) or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*", k
+                ):
+                    raise ValueError(f"invalid env variable name: {k!r}")
+                if not isinstance(v, str) or "\x00" in v:
+                    raise ValueError(f"invalid env value for {k}")
+                if k in SESSION_ENV_VARS or is_secret_env_name(k):
+                    continue
+                if k in (
+                    "DISPLAY",
+                    "CODECONTAINER_SPACE",
+                    "CODECONTAINER_SCREENS_INTERNAL",
+                    "CODECONTAINER_SCREENS_DIR",
+                ):
+                    continue
+                if minimal_env and k not in MINIMAL_RUN_ENV_ALLOW:
+                    continue
+                env[k] = v
+        env["DISPLAY"] = space.display
+        env["CODECONTAINER_SPACE"] = str(space.n)
+        env["CODECONTAINER_SCREENS_DIR"] = DIR
+        if minimal_env:
+            env.pop("CODECONTAINER_SCREENS_INTERNAL", None)
+        log_path = os.path.join(space.runtime, "apps.log")
+        log_f = open(log_path, "ab")
+        try:
+            with space.procs_lock:
+                if space.closing:
+                    raise RuntimeError("space is shutting down")
+                proc = subprocess.Popen(
+                    argv,
+                    env=env,
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+                entry = {
+                    "kind": "app",
+                    "pid": proc.pid,
+                    "pgid": proc.pid,
+                    "start": proc_starttime(proc.pid),
+                    "proc": proc,
+                    "log": log_path,
+                }
+                space.procs.append(entry)
+        except Exception:
+            log_f.close()
+            raise
+        log_f.close()
+        threading.Thread(target=proc.wait, daemon=True).start()
+        space.save_state()
+        return proc.pid
+
+    def _teardown(self, space: Space, extra_exclude: set[int] | tuple = ()) -> None:
+        with space.procs_lock:
+            space.closing = True
+
+        def step(name, fn, *args, **kwargs):
+            try:
+                fn(*args, **kwargs)
+            except Exception as e:
+                log_event(
+                    f"space {space.n}: teardown step {name} failed: "
+                    f"{type(e).__name__}: {e}"
+                )
+
+        step("remove by-key", remove_by_key, space.key, space.display)
+        exclude = {
+            os.getpid(),
+            *DAEMON_PROTECTED,
+            *space.creator_chain,
+            *extra_exclude,
+        }
+        step("display sweep", sweep, space.n, space.key, exclude_pids=exclude)
+        # Always attempt process teardown even if the sweep above failed.
+        step("stop processes", stop_space_processes, space)
+        step(
+            "marked sweep",
+            sweep_marked,
+            space.n,
+            exclude_pids=exclude,
+            timeout=1.0,
+        )
+        browser_uid = getattr(space, "browser_uid", None)
+        if browser_uid is not None:
+            step("browser uid cleanup", kill_uid_processes, browser_uid)
+
+        def cleanup_x_files():
+            for _ in range(10):
+                if not os.path.exists(x_socket_path(space.n)):
+                    break
+                if x_socket_answers(space.n):
+                    break  # an unrelated X server owns this display now: leave it
+                cleanup_stale_x(space.n, force=False)
+                if not os.path.exists(x_socket_path(space.n)):
+                    break
+                time.sleep(0.05)
+            cleanup_stale_x(space.n, force=False)
+
+        step("cleanup X socket", cleanup_x_files)
+        step("remove runtime dir", remove_runtime_dir, space.n)
+        # Remove browser dir before releasing the uid: uid is never reused while
+        # old files remain. If removal fails, release_browser_uid keeps it reserved.
+        step("remove browser dir", remove_browser_dir, space)
+        if browser_uid is not None:
+            step("release browser uid", self.release_browser_uid, space)
+        with self.lock:
+            self.used_web_ports.discard(space.web_port)
+
+    def destroy(
+        self,
+        n: int,
+        close_creator: bool = True,
+        exclude_pids: set[int] | tuple = (),
+    ) -> bool:
+        with self.lock:
+            space = self.live.pop(n, None)
+            if space is None:
+                return False
+            # Reserve n until _teardown finishes so a concurrent create cannot
+            # pick/reuse or clean this number's dirs.
+            self.destroying.add(n)
+        if close_creator and space.conn is not None:
+            with contextlib.suppress(OSError):
+                space.conn.shutdown(socket.SHUT_RDWR)
+        try:
+            self._teardown(space, extra_exclude=exclude_pids)
+        except Exception as e:
+            log_event(
+                f"space {n}: teardown failed: {type(e).__name__}: {e}"
+            )
+        finally:
+            with self.lock:
+                self.destroying.discard(n)
+                self.save_locked()
+        return True
+
+    def destroy_all(self) -> None:
+        with self.lock:
+            ns = list(self.live)
+        for n in ns:
+            try:
+                self.destroy(n)
+            except Exception as e:
+                log_event(f"space {n}: destroy_all failed: {type(e).__name__}: {e}")
+
+
+SPACES = Spaces()
+DAEMON_PROTECTED: set[int] = set()  # daemon pid + its ancestors at startup
+DAEMON_LOCK_FD: int | None = None
+
+
+# ------------------------------------------------------------------ daemon
+
+
+def entry_from_state(data: dict) -> dict:
+    try:
+        pid = int(data["pid"])
+    except (KeyError, TypeError, ValueError):
+        return {}
+    try:
+        pgid = int(data.get("pgid", pid))
+    except (TypeError, ValueError):
+        pgid = pid
+    return {"pid": pid, "pgid": pgid, "start": str(data.get("start") or "")}
+
+
+def cleanup_stale() -> None:
+    """Clean up spaces/orphans left by a previous daemon before serving.
+
+    Process matching uses ONLY our CODECONTAINER_SPACE=<n> env marker (and
+    tracked pid+starttime from state.json), never command lines or DISPLAY
+    alone, so unrelated Xvfb/bin/desktop/manual X servers are untouched.
+
+    Tradeoff: shell-started apps from a crashed screen that have DISPLAY=:10N
+    but no CODECONTAINER_SPACE marker (and unreadable env for other UIDs) are
+    deliberately left running rather than risk killing an unrelated process
+    on that display; taken() avoids reusing a display with lingering
+    processes, and future in-container app launches normally carry our marker.
+    """
+    candidates: dict[int, str] = {}
+    stored: dict[int, list[dict]] = {}
+    saved_browser: dict[int, str] = {}
+    saved_browser_uids: dict[int, int] = {}
+
+    if os.path.isdir(SPACES_ROOT):
+        for name in os.listdir(SPACES_ROOT):
+            if not name.isdigit():
+                continue
+            n = int(name)
+            if not (1 <= n <= MAX):
+                continue
+            candidates.setdefault(n, "")
+            runtime = os.path.join(SPACES_ROOT, name)
+            procs: list[dict] = []
+            try:
+                with open(os.path.join(runtime, "state.json")) as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    if isinstance(data.get("key"), str):
+                        candidates[n] = data.get("key") or ""
+                    bid = data.get("browser_id")
+                    if isinstance(bid, str) and BROWSER_ID_RE.fullmatch(bid):
+                        saved_browser[n] = bid
+                    elif isinstance(data.get("browser_dir"), str):
+                        base = os.path.basename(data["browser_dir"])
+                        if BROWSER_ID_RE.fullmatch(base):
+                            saved_browser[n] = base
+                    buid = data.get("browser_uid")
+                    if isinstance(buid, int) and is_managed_browser_uid(buid):
+                        saved_browser_uids[n] = buid
+                    elif buid is not None:
+                        log_event(
+                            f"stale state for space {n} has non-managed browser_uid {buid!r}; ignoring"
+                        )
+                    raw_procs = data.get("procs") or []
+                    if isinstance(raw_procs, list):
+                        procs = [p for p in raw_procs if isinstance(p, dict)]
+            except (OSError, ValueError):
+                pass
+            stored[n] = procs
+
+    try:
+        with open(SPACES_JSON) as f:
+            old = json.load(f)
+        if isinstance(old, list):
+            for item in old:
+                if isinstance(item, dict) and isinstance(item.get("n"), int):
+                    n = item["n"]
+                    if 1 <= n <= MAX:
+                        candidates.setdefault(n, "")
+                        if isinstance(item.get("key"), str) and item["key"]:
+                            candidates[n] = item["key"]
+    except (OSError, ValueError):
+        pass
+
+    if os.path.isdir(BY_KEY):
+        for name in os.listdir(BY_KEY):
+            path = os.path.join(BY_KEY, name)
+            try:
+                with open(path) as f:
+                    content = f.read().strip()
+            except OSError:
+                content = ""
+            m = DISPLAY_RE.fullmatch(content)
+            if m:
+                n = int(m.group(1))
+                if 1 <= n <= MAX:
+                    candidates.setdefault(n, "")
+                    if not candidates[n]:
+                        candidates[n] = name
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+            except OSError:
+                pass
+
+    exclude = set(DAEMON_PROTECTED) | {os.getpid()}
+    if not candidates:
+        for n in range(1, MAX + 1):
+            cleanup_stale_x(n, force=False)
+        atomic_write_json(SPACES_JSON, [])
+        return
+
+    stored_entries = {
+        n: [e for e in (entry_from_state(p) for p in stored.get(n, [])) if e]
+        for n in candidates
+    }
+    for n in candidates:
+        signal_entries(stored_entries.get(n, []), signal.SIGTERM, n)
+    for n in candidates:
+        try:
+            sweep_marked(n, exclude_pids=exclude, timeout=1.0)
+        except Exception as e:
+            log_event(f"stale marked sweep for space {n} failed: {type(e).__name__}: {e}")
+    for n in candidates:
+        signal_entries(stored_entries.get(n, []), signal.SIGKILL, n)
+    for n in candidates:
+        uid = saved_browser_uids.get(n)
+        if uid is not None:
+            try:
+                if not kill_uid_processes(uid):
+                    SPACES.used_browser_uids.add(uid)
+                    log_event(f"stale space {n}: uid {uid} processes remain; reserved")
+            except Exception as e:
+                log_event(f"stale space {n}: uid cleanup failed: {type(e).__name__}: {e}")
+    for n in candidates:
+        try:
+            for _ in range(10):
+                if not os.path.exists(x_socket_path(n)):
+                    break
+                if x_socket_answers(n):
+                    break  # unrelated active X server on this number: leave it
+                cleanup_stale_x(n, force=False)
+                if not os.path.exists(x_socket_path(n)):
+                    break
+                time.sleep(0.05)
+            cleanup_stale_x(n, force=False)
+            remove_runtime_dir(n)
+            bid = saved_browser.get(n)
+            if bid:
+                remove_browser_by_name(bid)
+        except Exception as e:
+            log_event(f"stale cleanup for space {n} failed: {type(e).__name__}: {e}")
+    for n in range(1, MAX + 1):
+        if n not in candidates:
+            cleanup_stale_x(n, force=False)
+    for path in glob.glob(f"{SPACES_JSON}.tmp.*"):
+        with contextlib.suppress(OSError):
+            os.remove(path)
+    for path in glob.glob(os.path.join(BY_KEY, ".*")):
+        with contextlib.suppress(OSError):
+            os.remove(path)
+    atomic_write_json(SPACES_JSON, [])
+
+
+class Handler(socketserver.StreamRequestHandler):
+    """One connection per agent session; its space lives while connected."""
+
+    def handle(self) -> None:
+        n: int | None = None
+        peer_pid = None
+        try:
+            creds = self.request.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, 12
+            )
+            pid, _uid, _gid = struct.unpack("3i", creds)
+            if pid > 0:
+                peer_pid = pid
+        except Exception:
+            peer_pid = None
+
+        def peer_cwd() -> str:
+            if peer_pid:
+                with contextlib.suppress(OSError):
+                    return os.readlink(f"/proc/{peer_pid}/cwd")
+            return os.getcwd()
+
+        def reply(msg: dict) -> bool:
+            try:
+                self.wfile.write((json.dumps(msg) + "\n").encode())
+                self.wfile.flush()
+                return True
+            except OSError:
+                return False
+
+        try:
+            for raw in self.rfile:
+                try:
+                    req = json.loads(raw)
+                except ValueError:
+                    if not reply({"error": "invalid JSON"}):
+                        break
+                    continue
+                if not isinstance(req, dict):
+                    if not reply({"error": "request must be a JSON object"}):
+                        break
+                    continue
+                op = req.get("op")
+                try:
+                    if op == "ping":
+                        reply({"ok": True, "pid": os.getpid(), "dir": DIR, "version": 2})
+                    elif op == "list":
+                        # A plain list/status connection must not create/destroy.
+                        reply({"spaces": SPACES.list_public()})
+                    elif op == "create":
+                        if n is not None:
+                            reply({"error": "this connection already has a space"})
+                            continue
+                        key = normalize_key(req.get("key", ""))
+                        label = req.get("label")
+                        if not isinstance(label, str) or not label:
+                            label = "agent"
+                        label = label[:200]
+                        cwd = req.get("cwd")
+                        if not isinstance(cwd, str) or not cwd:
+                            cwd = peer_cwd()
+                        space = SPACES.create(label, key, cwd, self.request, peer_pid)
+                        n = space.n
+                        reply(space.create_reply())
+                    elif op == "run":
+                        if n is None:
+                            reply({"error": "no space on this connection; send create first"})
+                            continue
+                        with SPACES.lock:
+                            space = SPACES.live.get(n)
+                        if space is None:
+                            n = None
+                            reply({"error": "this space was destroyed"})
+                            continue
+                        pid = SPACES.run_in_space(
+                            space,
+                            req.get("argv"),
+                            req.get("cwd"),
+                            req.get("env"),
+                            bool(req.get("minimal_env", False)),
+                        )
+                        reply({"ok": True, "pid": pid})
+                    elif op == "destroy":
+                        target = req.get("n", n)
+                        if target is None:
+                            reply(
+                                {
+                                    "error": "destroy needs n (or a created space on this connection)"
+                                }
+                            )
+                            continue
+                        if isinstance(target, bool) or not isinstance(target, int):
+                            reply({"error": "n must be an integer"})
+                            continue
+                        if target == n:
+                            if not reply({"ok": True, "n": n}):
+                                pass
+                            break
+                        requester = ancestor_pids(peer_pid) if peer_pid else set()
+                        if SPACES.destroy(target, exclude_pids=requester):
+                            reply({"ok": True, "n": target})
+                        else:
+                            reply({"ok": False, "error": f"no space {target}"})
+                    else:
+                        reply({"error": f"bad request {op}"})
+                except Exception as e:
+                    reply({"error": str(e)})
+        finally:
+            if n is not None:
+                requester = ancestor_pids(peer_pid) if peer_pid else set()
+                SPACES.destroy(n, close_creator=False, exclude_pids=requester)
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def daemon_ping(timeout: float = 0.5) -> dict | None:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(SOCK)
+            f = conn.makefile("rw")
+            f.write('{"op":"ping"}\n')
+            f.flush()
+            line = f.readline()
+        if not line:
+            return None
+        reply = json.loads(line)
+        return reply if isinstance(reply, dict) and reply.get("ok") else None
+    except (OSError, ValueError):
+        return None
+
+
+def acquire_daemon_lock() -> int | None:
+    fd = os.open(DAEMON_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        os.close(fd)
+        return None
+    return fd
+
+
+def daemon_lock_held() -> bool:
+    try:
+        fd = os.open(DAEMON_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
+            return True
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def cmd_daemon() -> None:
+    global DAEMON_PROTECTED, DAEMON_LOCK_FD
+    ensure_state_dir(create=True)
+    os.makedirs(BY_KEY, mode=0o700, exist_ok=True)
+    os.makedirs(SPACES_ROOT, mode=0o700, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(BY_KEY, 0o700)
+        os.chmod(SPACES_ROOT, 0o700)
+    lock_fd = acquire_daemon_lock()
+    if lock_fd is None:
+        print("screens: daemon already running", file=sys.stderr)
+        return
+    DAEMON_LOCK_FD = lock_fd
+    bound = False
+    server = None
+    try:
+        # Protect the auto-starting CLI/MCP/agent chain from stale sweeps.
+        DAEMON_PROTECTED = ancestor_pids(os.getpid())
+        cleanup_stale()
+        # Holding the lifetime lock proves no other screens daemon is live;
+        # any socket file left here is stale from a crashed daemon.
+        with contextlib.suppress(FileNotFoundError, OSError):
+            os.remove(SOCK)
+        server = Server(SOCK, Handler)
+        bound = True
+        with contextlib.suppress(OSError):
+            os.chmod(SOCK, 0o600)
+
+        def handle_signal(_signum, _frame):
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, handle_signal)
+        signal.signal(signal.SIGINT, handle_signal)
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        if server is not None:
+            with contextlib.suppress(Exception):
+                server.server_close()
+        DAEMON_PROTECTED = set()
+        SPACES.destroy_all()
+        if bound:
+            with contextlib.suppress(FileNotFoundError, OSError):
+                os.remove(SOCK)
+        with contextlib.suppress(Exception):
+            atomic_write_json(SPACES_JSON, [])
+        if DAEMON_LOCK_FD is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(DAEMON_LOCK_FD, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(DAEMON_LOCK_FD)
+            DAEMON_LOCK_FD = None
+
+
+# ------------------------------------------------------------------ CLI
+
+
+def sock_request(msg: dict, timeout: float = 30.0) -> dict:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(timeout)
+        conn.connect(SOCK)
+        f = conn.makefile("rw")
+        f.write(json.dumps(msg) + "\n")
+        f.flush()
+        line = f.readline()
+        if not line:
+            raise ConnectionError("screens daemon closed the connection")
+        return json.loads(line)
+
+
+def ensure_daemon(wait_timeout: float = 90.0) -> None:
+    ensure_state_dir(create=True)
+    if daemon_ping(0.5):
+        return
+    fd = os.open(AUTOSTART_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if daemon_ping(0.5):
+            return
+        env = os.environ.copy()
+        env["CODECONTAINER_SCREENS_DIR"] = DIR
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "daemon"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            env=env,
+        )
+        deadline = time.monotonic() + wait_timeout
+        while time.monotonic() < deadline:
+            if daemon_ping(0.5):
+                return
+            rc = proc.poll()
+            if rc is not None:
+                if daemon_ping(0.5):
+                    return
+                if rc != 0:
+                    raise RuntimeError(f"screens daemon exited with code {rc}")
+                # rc == 0 means another daemon owns the lifetime lock. Wait
+                # for it to answer, unless the lock has become free.
+                if not daemon_lock_held():
+                    if daemon_ping(0.5):
+                        return
+                    raise RuntimeError("screens daemon exited without becoming ready")
+            time.sleep(0.05)
+        raise RuntimeError(
+            f"screens daemon did not become ready within {wait_timeout:g}s "
+            "(try running: screens daemon)"
+        )
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def cmd_list(args: list[str]) -> int:
+    as_json = False
+    for arg in args:
+        if arg == "--json":
+            as_json = True
+        elif arg in ("-h", "--help"):
+            print(USAGE)
+            return 0
+        else:
+            print(f"screens: list: unknown argument '{arg}'", file=sys.stderr)
+            return 2
+    ensure_daemon()
+    reply = sock_request({"op": "list"}, timeout=10.0)
+    spaces = reply.get("spaces")
+    if not isinstance(spaces, list):
+        raise RuntimeError(reply.get("error", "invalid list reply"))
+    if as_json:
+        print(json.dumps(spaces))
+        return 0
+    if not spaces:
+        print("screens: no screens")
+        return 0
+    for s in spaces:
+        print(
+            f"{s['n']}\t{s['display']}\tvnc={s['vnc_port']}\t{s['web_port']}"
+            f"\t{s['key'] or '-'}\t{s['label']}\t{s['cwd']}\t{s['novnc_url']}"
+        )
+    return 0
+
+
+def cmd_stop(args: list[str]) -> int:
+    if any(a in ("-h", "--help") for a in args):
+        print(USAGE)
+        return 0
+    if len(args) != 1:
+        print("screens: stop needs <n> or --all", file=sys.stderr)
+        return 2
+    arg = args[0]
+    ensure_daemon()
+    if arg == "--all":
+        reply = sock_request({"op": "list"}, timeout=10.0)
+        spaces = reply.get("spaces") or []
+        if not spaces:
+            print("screens: no screens")
+            return 0
+        for s in spaces:
+            n = s["n"]
+            try:
+                r = sock_request({"op": "destroy", "n": n}, timeout=30.0)
+                if r.get("ok"):
+                    print(f"screens: stopped space {n}")
+            except OSError as e:
+                print(f"screens: failed to stop space {n}: {e}", file=sys.stderr)
+        return 0
+    if not re.fullmatch(r"\d+", arg):
+        print(f"screens: stop: invalid screen '{arg}'", file=sys.stderr)
+        return 2
+    n = int(arg)
+    if not (1 <= n <= MAX):
+        print(f"screens: no space {n}", file=sys.stderr)
+        return 1
+    reply = sock_request({"op": "destroy", "n": n}, timeout=30.0)
+    if reply.get("ok"):
+        print(f"screens: stopped space {n}")
+        return 0
+    if reply.get("error", "").startswith("no space"):
+        print(f"screens: no space {n}")
+        return 0
+    raise RuntimeError(reply.get("error", "failed to stop space"))
+
+
+def cmd_view(args: list[str]) -> int:
+    # screens-view reads spaces.json on its own; no daemon autostart needed.
+    here = os.path.dirname(os.path.realpath(__file__))
+    sibling = os.path.join(here, "screens-view")
+    if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+        viewer = sibling
+    else:
+        viewer = shutil.which("screens-view")
+    if not viewer:
+        raise RuntimeError(
+            "screens-view not found (expected a sibling executable or on PATH)"
+        )
+    try:
+        os.execv(viewer, [viewer, *args])
+    except OSError as e:
+        raise RuntimeError(f"cannot exec {viewer}: {e}") from None
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args:
+        print(USAGE, file=sys.stderr)
+        return 2
+    cmd = args[0]
+    if cmd in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    try:
+        if cmd == "daemon":
+            if len(args) > 1:
+                if args[1] in ("-h", "--help"):
+                    print(USAGE)
+                    return 0
+                print(f"screens: daemon: unknown argument '{args[1]}'", file=sys.stderr)
+                return 2
+            cmd_daemon()
+            return 0
+        if cmd == "list":
+            return cmd_list(args[1:])
+        if cmd == "stop":
+            return cmd_stop(args[1:])
+        if cmd == "view":
+            return cmd_view(args[1:])
+        print(f"screens: unknown command '{cmd}' (try: screens --help)", file=sys.stderr)
+        return 2
+    except (RuntimeError, OSError, ValueError, ConnectionError) as e:
+        print(f"screens: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

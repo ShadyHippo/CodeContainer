@@ -171,6 +171,8 @@ RUN set -eux; \
         tmux screen vim neovim nano zsh starship \
         httpie netcat-openbsd socat dnsutils iputils-ping net-tools \
         iproute2 lsof procps psmisc pv \
+    # --- code metrics -----------------------------------------------------------
+        cloc hyperfine lazygit tokei \
     # --- language runtimes (apt-provided) -------------------------------------
         python3 python3-pip python3-venv python3-dev pipx \
         ruby-full \
@@ -207,6 +209,11 @@ RUN set -eux; \
     #     baked in - they install and update in ~/.local via install-3d.
         xvfb openbox x11vnc websockify novnc xdotool xclip x11-utils \
         mesa-utils libgl1-mesa-dri \
+    # --- desktop polish: X utilities, terminal and fonts ------------------------
+    #     x11-xserver-utils adds xmodmap/xrdb (x11-utils already supplies
+    #     xdpyinfo); xauth provides per-screen Xauth cookies; xterm consumes the
+    #     Xresources copied below; fonts-ibm-plex backs the GTK/openbox fonts.
+        fonts-ibm-plex x11-xserver-utils xauth xterm \
     # --- inbound SSH, for VS Code Remote-SSH and T3's SSH environments --------
     #     Key-only and opt-in; the entrypoint starts sshd only when a public key
     #     is supplied. Brings openssh-client along as a dependency. Outbound SSH
@@ -407,6 +414,14 @@ COPY config/bashrc /etc/bash.bashrc.d-codecontainer
 COPY config/zshrc /etc/zsh/zshrc.d-codecontainer
 COPY config/AGENTS.md /etc/codecontainer/AGENTS.md
 COPY config/skills /etc/codecontainer/skills
+# Desktop polish: system-wide GTK/X11/openbox defaults and the IBM Plex fonts
+# installed from fonts-ibm-plex above.
+COPY config/desktop/gtk-3.0/settings.ini /etc/gtk-3.0/settings.ini
+COPY config/desktop/gtk-4.0/settings.ini /etc/gtk-4.0/settings.ini
+COPY config/desktop/Xresources /etc/X11/Xresources/90-codecontainer
+COPY config/desktop/openbox-theme/ /usr/share/themes/codecontainer/openbox-3/
+COPY config/desktop/openbox-rc.xml /etc/xdg/openbox/rc.xml
+COPY config/screen-viewer/ /usr/local/share/codecontainer/screen-viewer/
 COPY bin/preview /usr/local/bin/preview
 COPY bin/agent-notes /usr/local/bin/agent-notes
 COPY bin/tooling /usr/local/bin/tooling
@@ -418,13 +433,27 @@ COPY bin/pr-wait /usr/local/bin/pr-wait
 COPY bin/discforge /usr/local/bin/discforge
 COPY bin/desktop /usr/local/bin/desktop
 COPY bin/install-3d /usr/local/bin/install-3d
+COPY bin/screens /usr/local/bin/screens
+COPY bin/desktop-mcp /usr/local/bin/desktop-mcp
+COPY bin/screens-view /usr/local/bin/screens-view
+COPY bin/doctor /usr/local/bin/doctor
+COPY bin/agent-shell.sh /etc/codecontainer/agent-shell.sh
 
 RUN set -eux; \
-    chmod 0755 /usr/local/bin/preview /usr/local/bin/agent-notes /usr/local/bin/tooling /usr/local/bin/pair /usr/local/bin/chromium /usr/local/bin/ship /usr/local/bin/council /usr/local/bin/pr-wait /usr/local/bin/discforge /usr/local/bin/desktop /usr/local/bin/install-3d /usr/local/bin/ffmpeg-vmaf; \
+    chmod 0755 /usr/local/bin/preview /usr/local/bin/agent-notes /usr/local/bin/tooling /usr/local/bin/pair /usr/local/bin/chromium /usr/local/bin/ship /usr/local/bin/council /usr/local/bin/pr-wait /usr/local/bin/discforge /usr/local/bin/desktop /usr/local/bin/install-3d /usr/local/bin/ffmpeg-vmaf \
+      /usr/local/bin/screens /usr/local/bin/desktop-mcp /usr/local/bin/screens-view /usr/local/bin/doctor; \
+    chmod 0644 /etc/codecontainer/agent-shell.sh; \
     desktop --help >/dev/null && \
     install-3d --help >/dev/null && \
+    screens --help >/dev/null && \
+    desktop-mcp --help >/dev/null && \
+    screens-view --help >/dev/null && \
+    doctor --help >/dev/null && \
+    bash -n /etc/codecontainer/agent-shell.sh && \
     python3 -c "import ast,sys; [ast.parse(open(p).read(), p) for p in sys.argv[1:]]" \
-      /usr/local/bin/pr-wait /usr/local/bin/discforge; \
+      /usr/local/bin/pr-wait /usr/local/bin/discforge \
+      /usr/local/bin/screens /usr/local/bin/desktop-mcp \
+      /usr/local/bin/screens-view /usr/local/bin/doctor; \
     ldconfig; \
     ffmpeg-vmaf -hide_banner -filters > /tmp/vmaf-filters.txt; \
     grep -q libvmaf /tmp/vmaf-filters.txt; \
@@ -463,8 +492,16 @@ RUN set -eux; \
     id browser; \
     setpriv --version
 
+# Entrypoint gets its own late COPY + small smoke RUN so editing it does not
+# invalidate the helper-script smoke layer above. The embedded-Python check
+# finds every python3 -c (single/double quoted) and python3 <<TAG heredoc block
+# and AST-parses each one; zero blocks is a warning, not a failure, while a
+# malformed block fails. It does not assume a fixed block count.
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/entrypoint.sh
+RUN set -eux; \
+    chmod 0755 /usr/local/bin/entrypoint.sh; \
+    bash -n /usr/local/bin/entrypoint.sh; \
+    python3 -c 'import ast, pathlib, re, sys; q=chr(39); q2=chr(34); path=sys.argv[1]; s=pathlib.Path(path).read_text(); inline=r"python3\s+-c\s+(?:" + q + r"([^" + q + r"]*)" + q + r"|" + q2 + r"((?:\\.|[^" + q2 + r"\\])*)" + q2 + r")"; heredoc=r"python3[^\n]*<<-?\s*(?:" + q + r"|" + q2 + r")?([A-Za-z_][A-Za-z0-9_]*)(?:" + q + r"|" + q2 + r")?[^\n]*\n(.*?)\n\1(?=\s|$)"; unesc=chr(92)+chr(92)+"([" + chr(92)+chr(92)+q2+chr(36)+chr(96)+chr(92)+"n])"; blocks=[]; [blocks.append(m.group(1) if m.group(1) is not None else re.sub(unesc, chr(92)+"1", m.group(2))) for m in re.finditer(inline, s, re.S)]; [blocks.append(m.group(2)) for m in re.finditer(heredoc, s, re.S)]; [ast.parse(b, path) for b in blocks]; print("entrypoint embedded python:", len(blocks), ("block(s) OK" if blocks else "warning: none found (skipped)"))' /usr/local/bin/entrypoint.sh
 
 # =============================================================================
 # 11. Language servers, in their own layers
@@ -510,6 +547,11 @@ ENV NPM_CONFIG_PREFIX=/root/.local
 ARG GIT_SHA=unknown
 RUN install -d /etc/codecontainer \
  && printf '%s\n' "${GIT_SHA}" > /etc/codecontainer/commit
+
+# Interactive shell hook, sourced via BASH_ENV. Deliberately after every build
+# RUN layer so the hook runs for agents' bash shells but never during the image
+# build itself.
+ENV BASH_ENV=/etc/codecontainer/agent-shell.sh
 
 WORKDIR /root/Projects
 # Docker 29 rejects port ranges in the image's ExposedPorts (EXPOSE), even

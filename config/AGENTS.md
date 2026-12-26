@@ -2,9 +2,29 @@
 
 A single Ubuntu 26.04 container on a home NAS (Unraid), reached over Tailscale.
 T3 Code drives OpenCode headlessly. There is no physical display or
-`localhost`: to show work, bind a port and hand the user a link. For GUI apps
-that need a pointer and live feedback, use the `desktop` skill (`desktop start`
-prints a noVNC URL for a Preview tab; `desktop stop` cleans up).
+`localhost`: to show work, bind a port and hand the user a link. For GUI work
+use the `desktop` skill: each session gets a private screen via the
+`desktop-mcp` MCP tools. Call `screen_info` first and wait; it returns the
+exact `export DISPLAY=:N` and, when Xauth is active, `export XAUTHORITY=...`
+lines (use both; the `-ac` fallback omits XAUTHORITY), plus a password-bearing
+noVNC URL. Screens are created on first tool use. Idle TTL (30 min default,
+`CODECONTAINER_SCREEN_TTL`, 0 disables) measures MCP tool inactivity plus
+active viewer connections to the screen's VNC/web port; a running GUI app with
+no MCP calls/viewers can still be reaped, so call `screen_info` or another tool
+to keep it alive, or set TTL=0 to persist until MCP process exit/LRU
+eviction/`screens stop`/daemon stop. LRU cap is 32
+(`CODECONTAINER_MAX_SCREENS`); a T3/OpenCode session ending does not
+immediately destroy its screen. `desktop start` remains a shared throwaway
+fallback; `screens view` prints the tokenized viewer URL (open the printed
+URL); `doctor` checks the environment.
+
+## "DeepSeek" means DeepSeek V4.1 Flash
+
+When the user says "DeepSeek" (including "DeepSeek subagents"), they always mean
+`opencode-go/deepseek-v4.1-flash` — never `opencode-go/deepseek-v4-pro`. The user
+does not consider Pro a good model. Do not select Pro for a subagent, delegate,
+council seat, text generator or default model unless the user explicitly names
+"DeepSeek V4 Pro" in the current request.
 
 ## Preserve every audio and subtitle track
 
@@ -100,10 +120,18 @@ non-project files too (`/root/.config`, `/tmp`, `/mise`).
 
    Don't take 3773 (T3 Code) or 4096 (the optional OpenCode API).
 
-   For desktop apps (Blender, CAD, slicers), `desktop` does this for you: it
-   starts a throwaway Xvfb/openbox/x11vnc session, serves it over noVNC on a
-   reachable port, and prints the URL. Apps live in `~/.local/opt` and update
-   with `install-3d <tool>` - never bake them into the image.
+   For desktop apps (Blender, CAD, slicers), use the `desktop` skill's
+   per-session screen: call `screen_info` first and use both its exact
+   `export DISPLAY=:N` and, when Xauth is active, `export XAUTHORITY=...`
+   lines (or prefix commands with `DISPLAY=:N XAUTHORITY=/path/to/Xauthority`;
+   the `-ac` fallback omits XAUTHORITY). Shells start headless; the `BASH_ENV`
+   hook exports both DISPLAY and XAUTHORITY when a session key matches. People
+   can watch or take over via the noVNC URL from `screen_info` or the viewer
+   URL printed by `screens view` (open the printed URL; the token is in the
+   `#token=...` fragment). `desktop start` still provides a shared throwaway
+   Xvfb/openbox/x11vnc session if needed. Apps live in `~/.local/opt` and
+   update with `install-3d <tool>` - never bake them into the image. Run
+   `doctor` if the environment looks wrong.
 
 2. Run `preview`. It prints a URL for every listener using `PREVIEW_HOST` and
    flags loopback binds that work here but 404 for the user. Ports are direct —
@@ -315,7 +343,10 @@ user, keeping the renderer sandbox on and keeping `GH_TOKEN`, `~/Projects` and
 
 `CHROMIUM_NO_SANDBOX=1` falls back to `--no-sandbox` when namespaces are
 unavailable. Playwright launched from Node still runs as root; use the wrapper
-for untrusted pages. If a project pins a different Playwright version, run
+for untrusted pages. Per-session screen browsers launched by `desktop-mcp` run
+under their own distinct unprivileged numeric uid per screen (allocated from
+the `CODECONTAINER_BROWSER_UID_BASE` range, default `30000`), isolating each
+screen's browser profile. If a project pins a different Playwright version, run
 `npx playwright install chromium` there once.
 
 ## Git — HTTPS only, no SSH

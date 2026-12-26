@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Agent screens — CodeContainer</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-icon" src="/static/favicon.svg" alt="" width="30" height="30">
+        <div>
+          <h1>Agent screens</h1>
+          <p class="subtitle">Live virtual displays from active agent sessions on this container.</p>
+        </div>
+      </div>
+      <div class="topbar-meta">
+        <span id="count-badge" class="badge" hidden>0 live</span>
+        <span id="refresh-state" class="refresh-state" title="Refreshes every 2 seconds">connecting…</span>
+      </div>
+    </header>
+
+    <div id="banner" class="banner" role="status" hidden></div>
+
+    <main>
+      <section id="empty-state" class="empty-state" hidden>
+        <div class="empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="56" height="56" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="8" y="11" width="48" height="33" rx="4"></rect>
+            <path d="M24 53h16M32 44v9"></path>
+            <path d="M20 27h24" opacity=".45"></path>
+          </svg>
+        </div>
+        <h2 id="empty-title">No agent screens are active</h2>
+        <p id="empty-detail" class="empty-detail">
+          When an agent starts a screen with the desktop-mcp tools, its display shows up
+          here automatically. Open a card to view the session in a new tab.
+        </p>
+        <div class="empty-hint">
+          <span>Agents start screens with the desktop-mcp tools;</span>
+          <code>screens</code>
+          <span>lists them.</span>
+        </div>
+      </section>
+
+      <section id="cards" class="cards" aria-live="polite"></section>
+    </main>
+
+    <footer class="footer">
+      <span>CodeContainer · <code>screens-view</code></span>
+      <span id="state-path" class="state-path"></span>
+    </footer>
+  </div>
+
+  <div id="preview-modal" class="modal" hidden>
+    <div class="modal-backdrop" data-close="1"></div>
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <span class="dot"></span>
+          <h2 id="modal-title">Screen preview</h2>
+          <a id="modal-external" class="modal-external" target="_blank" rel="noopener noreferrer">Open in new tab ↗</a>
+        </div>
+        <button id="modal-close" class="icon-btn" type="button" aria-label="Close preview" data-close="1">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="preview-loading" class="preview-loading">
+          <span>Connecting to noVNC…</span>
+        </div>
+        <iframe id="preview-frame" title="Agent screen preview" allow="clipboard-read; clipboard-write" referrerpolicy="no-referrer"></iframe>
+      </div>
+      <div class="modal-foot">
+        <span id="modal-note">If the preview stays blank, this noVNC page blocks embedding — use <strong>Open in new tab</strong> above.</span>
+        <button id="modal-reload" class="btn ghost" type="button">Reload preview</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
