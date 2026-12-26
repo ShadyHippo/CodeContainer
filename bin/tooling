@@ -20,6 +20,8 @@ RULES_FILES=(
 HEARTBEAT="${TOOLING_HEARTBEAT:-600}"
 # How often the watch loop stats the install roots (seconds).
 INTERVAL="${TOOLING_INTERVAL:-15}"
+# Written by the entrypoint while mise install/bootstrap is still pending.
+MISE_PROVISIONING_MARKER="${MISE_PROVISIONING_MARKER:-/tmp/codecontainer-mise-provisioning}"
 
 # Tools that ship in the image or arrive through mise/npm. name|version args.
 PROBED=(
@@ -133,7 +135,7 @@ render() {
 
   local mise_line=""
   if command -v mise >/dev/null 2>&1; then
-    mise_line="$(mise ls 2>/dev/null | awk 'NF{printf "%s %s, ", $1, $2}' | sed 's/, $//')"
+    mise_line="$(MISE_OFFLINE=1 mise ls --global --installed 2>/dev/null | awk 'NF{printf "%s %s, ", $1, $2}' | sed 's/, $//')"
   fi
 
   local lsp_line=""
@@ -157,7 +159,19 @@ render() {
 Trust this over any other list of what exists here - do not probe by hand."
   emit "${present%, }"
   [ -n "$optional" ] && emit "also present: ${optional%, }"
-  [ -n "$mise_line" ] && emit "mise-managed runtimes: $mise_line"
+  [ -n "$mise_line" ] && emit "mise-managed tools: $mise_line"
+  if [ -e "$MISE_PROVISIONING_MARKER" ]; then
+    local marker_state="pending"
+    if [ -r "$MISE_PROVISIONING_MARKER" ] && \
+        [ "$(tr -d '[:space:]' < "$MISE_PROVISIONING_MARKER" 2>/dev/null || true)" = "failed" ]; then
+      marker_state="failed"
+    fi
+    if [ "$marker_state" = "failed" ]; then
+      emit "mise provisioning: failed or timed out (marker: $MISE_PROVISIONING_MARKER) - run \`mise install\`, then restart the container (or remove the marker); mise-managed tools may be missing; do not probe by hand."
+    else
+      emit "mise provisioning: still in progress (marker: $MISE_PROVISIONING_MARKER) - mise-managed tools may appear shortly; do not probe by hand, wait for the next refreshed block."
+    fi
+  fi
   [ -n "$lsp_line" ] && emit "language servers: $lsp_line"
   [ -n "$npm_line" ] && emit "global npm packages: $npm_line"
   [ -n "$browser_line" ] && emit "playwright browsers: $browser_line"
@@ -200,10 +214,16 @@ for path in sys.argv[1:]:
 PY
 }
 
-signature() {  # cheap "did anything get installed" probe: install-root mtimes
+signature() {  # cheap "did anything get installed" probe: install-root mtimes + marker state
   { stat -c '%n %Y' /root/.local/bin /root/.local/lib /root/.local/share \
       /mise /mise/installs /root/.config/mise /usr/local/bin 2>/dev/null
     stat -c '%y' /root/.config/mise/config.toml /etc/mise/config.toml 2>/dev/null
+    if [ -e "$MISE_PROVISIONING_MARKER" ]; then
+      stat -c '%n %Y %s' "$MISE_PROVISIONING_MARKER" 2>/dev/null || true
+      cat "$MISE_PROVISIONING_MARKER" 2>/dev/null || true
+    else
+      printf '%s absent\n' "$MISE_PROVISIONING_MARKER"
+    fi
   } | md5sum | cut -d' ' -f1
 }
 

@@ -123,18 +123,63 @@ Then pair your devices — see [Pairing a device](#pairing-a-device).
 If `make` isn't installed: run `./scripts/preflight.sh`,
 `docker compose up -d --build`, and `./scripts/no-ssh-egress.sh apply` directly.
 
-**First boot installs OpenCode 2** (`@opencode/cli`) with npm into the
-`~/.local` bind mount — the location T3 Code expects a provider CLI to live in,
-and the only kind of install it can update itself. It is deliberately *not*
-baked into the image, so there is exactly one copy. After first boot, "Update
-now" in T3 Code's **Settings → Providers** is the update path: it runs
-`npm install -g --prefix ~/.local`, which survives rebuilds. Override the
-first-boot version with `OPENCODE_CHANNEL`.
+**First boot prepares the fast-moving tooling, with network access required.**
+Everything that changes often is deliberately not baked into the image, so
+updating it never needs a rebuild or redeploy. Startup order is:
+
+1. **mise tooling** — Rust, Go, gopls/goimports/dlv, rust-analyzer, uv, bun,
+   deno, typst, lua-language-server and the Node JS CLIs/LSPs — is installed
+   into the `/mise` bind mount by a bounded synchronous `mise install` first
+   (can take minutes on first boot; `MISE_SYNC_TIMEOUT` default `120`, TERM +
+   15s kill-after, non-fatal). If that fails or times out, startup continues
+   with a provisioning marker (`/tmp/codecontainer-mise-provisioning`, wiped on
+   start) and a full background retry runs with `MISE_INSTALL_TIMEOUT` default
+   `1800` (TERM + 30s kill-after). The marker holds `pending` during retry,
+   clears on sync/retry success, or becomes `failed` if the retry also fails;
+   manual `mise install` does not clear the marker itself (the next successful
+   sync/retry or a restart does), and startup clears stale markers before the
+   install guards. The agent-rules tooling block is rendered once synchronously
+   after the bootstrap, before T3 starts; while the marker exists `tooling`
+   reports pending or failed state with remediation. Automatic
+   `mise up` is **opt-in** (`MISE_AUTO_UPGRADE=1`; default `0`) because it
+   replaces all unpinned `latest` tools as root; when enabled it runs in the
+   background after startup (including first boot, after any retry) with
+   `MISE_UPGRADE_TIMEOUT` default `900` and refreshes the block again. The
+   default update path is manual `mise up` inside the container — no image
+   rebuild.
+2. **OpenCode 2** installs with npm into the `~/.local` bind mount (where T3
+   expects a provider CLI and can update it itself via Settings → Providers;
+   override the first-boot version with `OPENCODE_CHANNEL`).
+3. **T3 Code** installs `t3@${T3_VERSION:-latest}` with npm into the same
+   persistent prefix (`npm install -g --prefix ~/.local t3@latest` updates it
+   durably). Installs/upgrades are staged, validated, and rolled back if
+   anything fails, keeping an existing working install; `latest` requires a
+   stable release (an installed nightly/preview prerelease is replaced with
+   stable), and an explicitly changed `T3_VERSION` is reconciled on boot. The
+   startup recovery also restores a complete or package-only backup
+   (reconstructing `bin/t3` from `package.json` if needed) and prunes stale
+   `.t3-work.*` dirs after an interrupted upgrade; validation failures roll the
+   package back to the retained backup. The first
+   `t3 serve` also downloads the T3 runtime binary from GitHub into
+   `/root/.t3code/runtime` (persisted, so a first boot needs network and later
+   starts reuse it). `T3_CHANNEL` overrides the launch command via `npx` and
+   skips the T3 npm install entirely. New images do not bake T3 into
+   `/usr/local/bin`; `~/.local/bin/t3` is first on PATH. On upgrade from an old
+   image, a legacy baked `/usr/local/bin/t3` may still exist until the next
+   rebuild while the entrypoint installs the persistent copy into `~/.local`
+   (which PATH resolves first).
+4. **Services start**: sshd, the OpenCode HTTP server and T3 Code. The compose
+   healthcheck uses `start_period: 1800s` so first-boot npm installs, the
+   synchronous mise bootstrap and the first T3 runtime download are not marked
+   unhealthy.
 
 OpenCode is **not** managed by mise. T3 reports version-manager installs as
-"Update available" but cannot update them (mise pins versions in its config,
-and `mise install` never bumps a `latest` pin), which leaves a permanent nag
-with no button. `rust`/`go` stay on mise because T3 never touches them.
+"Update available" but classifies them as manual and cannot update them, so
+OpenCode stays npm-global where T3 can drive it. The mise tools (including
+rust/go) are fine under mise because T3 never touches them, and manual `mise up`
+keeps them current without a rebuild. Rebuilds remain for the base image, apt
+packages/security updates, Node, Playwright + browsers, clangd and helper
+scripts.
 
 ## How it works
 
@@ -156,9 +201,10 @@ or nothing is reachable from off-host. It defaults to `127.0.0.1`.
 | `/root/Projects`          | bind, rw | your projects — the **only** host path      |
 | `/tmp`                | bind     | big disk scratch, wiped between sessions   |
 | `/secrets`            | bind, ro | sshd `authorized_keys`; **not** where `GH_TOKEN` lives |
-| `/root/.config`       | volume or bind mount | opencode config, `gh`, global git config |
-| `/root/.local`        | volume or bind mount | agent-installed tooling (survives rebuild) |
-| `/root/.t3code`       | volume or bind mount | T3 Code state                              |
+| `/root/.config`       | volume or bind mount | opencode config, `gh`, global git config, mise global config |
+| `/root/.local`        | volume or bind mount | OpenCode, T3 Code and agent-installed tooling (survives rebuild) |
+| `/mise`               | volume or bind mount | mise-managed toolchains and LSPs (survives rebuild) |
+| `/root/.t3code`       | volume or bind mount | T3 Code state and downloaded runtime versions |
 | `/root/go`, caches    | volume   | go / npm / cargo / pip caches              |
 
 **The "where am I" trick.** Agents have no idea they're in a remote container
@@ -259,8 +305,13 @@ Key settings:
 | `SCRATCH_WIPE_ON_START`| wipe `/tmp` on start (default `1`)                   |
 | `DISCFORGE_WORK`       | encoder scratch for disc rips: a pool with room for two copies of the biggest title. Never `/tmp` (wiped on start) |
 | `UMASK`                | umask for everything the container writes (default `0000` → dirs `777`, files `666`, so a sibling `nobody:users` container can move them; set `0022` for root-only output) |
-| `T3_CHANNEL`           | runtime T3 Code channel override: empty (baked build), `latest` (stable), `nightly`, or a pinned version (e.g. `0.1.0`). Switches without an image rebuild |
-| `T3_VERSION`           | build arg for the T3 Code version baked into the image (default `latest` = stable). Set to `nightly` for nightly builds |
+| `T3_CHANNEL`           | runtime T3 Code channel override: empty (persistent npm-global build in `~/.local`), `latest` (stable), `nightly`, or a pinned version (e.g. `0.1.0`). Launches via `npx` without an image rebuild and skips the first-boot persistent T3 install |
+| `T3_VERSION`           | build arg / env for the T3 Code version installed into `~/.local` on first boot (default `latest` = stable; explicit changed values are reconciled on boot via staged swap; `latest` replaces any installed prerelease with stable). Set to `nightly` for nightly builds |
+| `MISE_AUTO_INSTALL`    | install the tools in `/etc/mise/config.toml` into `/mise` on boot (default `1`; `0` skips synchronous install, background retry and upgrade) |
+| `MISE_AUTO_UPGRADE`    | opt-in: run `mise up` in the background after startup, including first boot, to refresh all unpinned `latest` tools (default `0`; set `1` to enable) |
+| `MISE_SYNC_TIMEOUT`    | seconds allowed for the synchronous boot `mise install` before TERM (plus 15s kill-after; default `120`); failures continue startup and retry in background |
+| `MISE_INSTALL_TIMEOUT` | seconds allowed for the background retry of `mise install` before TERM (plus 30s kill-after; default `1800`; first boot compiles Go tools) |
+| `MISE_UPGRADE_TIMEOUT` | seconds allowed for background `mise up` before TERM (plus 30s kill-after; default `900`) |
 | `SHM_SIZE`             | shared memory for headless browsers (default `4gb`)  |
 | `ENABLE_SSH`           | start the key-only sshd for Remote-SSH (default `1`; off until a key is present) |
 | `SSH_AUTHORIZED_KEYS_FILE` | public keys for sshd, default `/secrets/authorized_keys` |
@@ -273,12 +324,22 @@ or it vanishes on the next rebuild. The rules:
 
 | Kind of tool | Durable location | How |
 | ------------ | ---------------- | --- |
-| Node / JS    | `/root/.local` (bind mount) | `npm install -g <pkg>` — `NPM_CONFIG_PREFIX=/root/.local` is set, and `~/.local/bin` is first on `PATH` |
+| Node / JS    | `/root/.local` (bind mount) | `npm install -g <pkg>` — `NPM_CONFIG_PREFIX=/root/.local` is set, and `~/.local/bin` is first on `PATH`. OpenCode, T3 Code and agent-installed npm globals live here |
 | Python       | project venv or `/root/.local` | `uv venv && uv pip install ...` inside the project (preferred), or `pip install --user` |
-| Rust / Go / Java / .NET | `/mise` (bind mount) | `mise use rust@stable`, `mise use java@21`, etc. — pinned per project via `mise.toml` |
+| Rust / Go / Java / .NET and mise tools | `/mise` (bind mount) | System defaults from `/etc/mise/config.toml` are installed on first boot; update with `mise up`. Projects pin their own with `mise use rust@stable`, `mise use java@21`, etc. (`mise.toml` / `.tool-versions`) |
 | Other binaries (static builds, HandBrake, …) | `/root/.local/bin` or the project dir | download/extract there; it is already on `PATH` |
 | 3D/GUI apps (Blender, OrcaSlicer, OpenSCAD, FreeCAD) | `/root/.local/opt` | `install-3d <tool>` installs the latest into `~/.local/opt/<tool>-<version>/`, links ~/.local/bin/<tool>, and keeps the previous version. No image rebuild; AppImages are extracted, so no FUSE is needed |
 | apt packages (`apt-get install`) | **not durable** | lands in the container layer; fine for "right now", lost on rebuild. Add to the Dockerfile if you want it permanent |
+
+Tool versions do not need an image rebuild: mise-managed tools update with
+plain `mise up` (all configured tools) or a backend-qualified single tool such
+as `mise up aqua:astral-sh/uv`, `mise up npm:pnpm` or
+`mise up go:golang.org/x/tools/gopls` (`mise up uv` / `mise up pnpm` are
+no-ops because config keys are backend-qualified). Automatic boot upgrade is
+opt-in (`MISE_AUTO_UPGRADE=1`); OpenCode/T3/other npm globals update with
+`npm install -g --prefix ~/.local <pkg>@latest`, and GUI apps with `install-3d`.
+Rebuild for base/apt/security updates, Node, Playwright and browsers, clangd,
+the X/screens stack or helper scripts.
 
 **GUI apps get a screen, not an image update.** Each agent session gets a
 private X display on its first `desktop-mcp` tool call; `screen_info` returns
@@ -445,8 +506,24 @@ desktop does not use Xauth; MCP tools still use per-session screens). The
 
 `doctor` is a read-only self-check (no network calls, no persistent state
 changes; its daemon `ping` is a read-only socket probe), grouped by category
-(binaries, screens, MCP (`[mcp]`), browser, media/VMAF, GPU, buildah, SSH,
-resources, env) with `PASS`/`WARN`/`FAIL` lines and a summary. It checks the X
+(binaries, mise, screens, MCP (`[mcp]`), browser, media/VMAF, GPU, buildah, SSH,
+resources, env) with `PASS`/`WARN`/`FAIL` lines and a summary. Binary checks
+for mise-provisioned tools (`go`, `cargo`, `rustc`, `pnpm`, `bun`, `deno`,
+`typst`) only WARN when absent (check `mise install`); `java` is per-project
+only and its WARN points at `mise use java@21`; baked tools still FAIL. The
+`[mise]` group checks the `mise` binary, that the `/mise` data dir is a
+writable mountpoint (WARN if it is writable but not a mount, since tools would
+not survive a rebuild), parses the active global mise config(s) with `tomllib`
+and compares configured `[tools]` keys against the offline installed set
+(`MISE_OFFLINE=1 mise ls --global --installed --json`), reporting PASS only when
+all configured tools are installed and WARN with installed/expected counts plus
+missing names otherwise (also WARN on config parse errors or no configured
+tools). A pending provisioning marker WARNs in progress. A failed marker still
+runs the same completeness check: `PASS` notes that all configured tools are
+installed and the failed marker is stale if complete, otherwise `WARN` reports
+missing tools with remediation to run `mise install` then restart (or remove
+the marker). `doctor` is read-only and never removes the marker itself. It
+also checks the X
 tools, `xauth` (and `-ac` fallback warnings), `setpriv`, the legacy `browser`
 wrapper account, per-space browser uid range/free-slot availability
 (`CODECONTAINER_BROWSER_UID_BASE`), state-dir ownership/mode, a hardened
@@ -708,25 +785,27 @@ VS Code's remote server lives in `~/.vscode-server`, symlinked here to
 
 ## What's inside
 
-Ubuntu 26.04 LTS. Roughly 14.4 GB unpacked (~6 GB of it the Intel oneAPI
-SYCL toolchain, so a SYCL engine can be built on the B580 in-image).
+Ubuntu 26.04 LTS. Roughly 14 GB unpacked (~6 GB of it the Intel oneAPI
+SYCL toolchain, so a SYCL engine can be built on the B580 in-image). The
+fast-moving toolchains and LSPs are not in the image; they are provisioned into
+the persistent `/mise` and `~/.local` bind mounts on first boot.
 
 | Area        | Included                                                              |
 | ----------- | --------------------------------------------------------------------- |
-| Agents      | T3 Code (stable by default); **OpenCode 2 installs on first boot** (see below); Playwright (Chromium + Firefox) |
+| Agents      | T3 Code (stable by default; **installs persistently into `~/.local` on first boot**, runtime downloaded on first serve); **OpenCode 2 installs on first boot** (see above); Playwright (Chromium + Firefox, baked) |
 | Remote edit | `openssh-server` for VS Code Remote-SSH and T3 SSH environments — key-only, and it does not start until a public key is present |
-| Languages   | Node 24 (pnpm/yarn/bun/deno), TypeScript, Python 3.14, Ruby, PHP 8.5, Elixir/Erlang, Lua, C/C++ (gcc 15, clang 21) |
-| Via mise    | **Rust, Go and Java** out of the box; any project can pin its own (`mise use go@1.24`, `.tool-versions`, …) |
+| Languages   | Node 24 (container control plane), Python 3.14, Ruby, PHP 8.5, Elixir/Erlang, Lua 5.4, C/C++ (gcc 15, clang 21) |
+| Via mise    | Provisioned into `/mise` synchronously on first boot: **Rust, Go**, gopls/goimports/dlv, rust-analyzer, uv, bun, deno, Typst, lua-language-server, and **Node JS tooling** — pnpm, yarn, TypeScript/tsc, tsx, ESLint, Prettier. Update with manual `mise up` (automatic boot upgrade is opt-in via `MISE_AUTO_UPGRADE=1`); any project can pin its own (`mise use go@1.24`, `.tool-versions`, …) |
 | Build tools | make, CMake, Ninja, Meson, autotools, protobuf                        |
 | Databases   | PostgreSQL 18, MariaDB 11, Redis 8, SQLite (run as processes)         |
-| Docs/media  | Pandoc, Typst, TeX Live, ImageMagick, ffmpeg, Graphviz                |
+| Docs/media  | Pandoc, TeX Live, ImageMagick, ffmpeg, Graphviz; Typst via mise       |
 | Desktop/3D  | `desktop-mcp` per-session agent screens + `desktop` shared throwaway X session (Xvfb + openbox + x11vnc + noVNC in a Preview tab); `screens` CLI + token-gated `screens-view` picker; `doctor` self-check; `install-3d` installs/updates Blender, OrcaSlicer, OpenSCAD and FreeCAD into `~/.local/opt` (not baked in) |
 | GPU video   | ffmpeg with vaapi/qsv/nvenc + PSNR/SSIM/XPSNR; `ffmpeg-vmaf` (libvmaf 3 built in-image) for perceptual scoring; `mediainfo`, `mkvtoolnix`, `vainfo`. Pass `/dev/dri` for hardware transcode. |
 | GPU compute | Vulkan (`mesa-vulkan-drivers` + `vulkaninfo`) for llama.cpp and other GPU inference, and Intel's Level Zero / oneAPI stack (`libze1`, `libze-intel-gpu1`, `intel-opencl-icd`, `intel-ocloc`, DPC++ + oneMKL) so SYCL engines can be built and run. Source oneAPI with `. /opt/intel/oneapi/setvars.sh`; build for Battlemage with `-DSTRATA_SYCL_AOT=bmg-g21`. |
 | Disc rips   | `discforge` — probe, interlace classification, encode, and an audit gate (VMAF/fps/tracks/interlace) for turning ARM rips into a Jellyfin library. See the `organize-rips` skill. |
 | Build/push  | `buildah` — daemonless image builds and pushes. **No docker socket, ever.** Needs `security_opt: seccomp=unconfined`. |
-| LSPs        | rust-analyzer, gopls, clangd, lua-language-server, typescript-language-server, pyright, bash/yaml/json/html/css/tailwind/dockerfile |
-| CLI         | git + delta, gh, ripgrep, fd, fzf, bat, jq, tmux, lazygit, cloc, hyperfine, tokei, shellcheck, shfmt, `council` (legacy cheap-review CLI; the skill drives the loop) |
+| LSPs        | clangd (baked); rust-analyzer, gopls, lua-language-server, typescript-language-server, pyright, bash/yaml/json/html/css/tailwind/dockerfile via mise on first boot |
+| CLI         | git + delta, gh, ripgrep, fd, fzf, bat, jq, tmux, lazygit, cloc, hyperfine, tokei, shellcheck, shfmt; via mise: uv, bun, deno, pnpm, yarn, tsc, tsx; `council` (legacy cheap-review CLI; the skill drives the loop) |
 
 Python is locked to venvs (`PIP_REQUIRE_VIRTUALENV=1`) — a bare `pip install`
 fails on purpose. Use `uv venv` or `python3 -m venv`.
@@ -739,8 +818,10 @@ docker compose build --build-arg NODE_MAJOR=24
 ship                              # build and push with buildah, then deploy
 ```
 
-There is no CI: the image is ~14.4 GB unpacked, so it is built and pushed with
-`buildah` where it runs, not on a hosted runner.
+There is no CI: the image is ~14 GB unpacked, so it is built and pushed with
+`buildah` where it runs, not on a hosted runner. Fast-moving tooling no longer
+bakes into the image (mise tools and T3/OpenCode install into bind-mounted
+storage on first boot), which keeps the build smaller and faster.
 
 If you pull from GHCR instead of building, the package is private by default —
 `docker login ghcr.io` with a `read:packages` PAT, or make it public.
@@ -749,12 +830,13 @@ If you pull from GHCR instead of building, the package is private by default —
 
 ```
 Dockerfile                 the image (distro apt layer + oneAPI layer, each cleaned in place)
-entrypoint.sh              clears scratch, seeds rules/skills, wires desktop MCP, starts services
+entrypoint.sh              clears scratch, seeds rules/skills, installs T3/OpenCode/mise tools, wires desktop MCP, starts services
 compose.example.yaml       committed template  (copy to compose.yaml)
 compose.yaml               YOUR config - gitignored, never committed
 compose.host.yaml          optional host-networking override
 Makefile                   thin wrappers over docker compose + scripts
 config/AGENTS.md           the "where you are" rules seeded into every agent
+config/mise.toml           system-wide mise tools, installed into /mise on first boot
 config/gitconfig           system git defaults (identity, HTTPS cred helper)
 config/{bashrc,zshrc}      shell setup
 config/desktop/            system GTK/X11/openbox defaults + IBM Plex theme
@@ -788,20 +870,60 @@ bin/ship                   build and push with buildah, deploy via DockerDeploy
   risk at boot.
 - **Agents install into `~/.local`,** so `npm ls -g` won't show the image's
   globally installed tools. Intentional: image tooling is in `/usr/local`,
-  agent-installed tooling persists in `~/.local`. OpenCode itself lives there
-  (`~/.local/bin/opencode`) because that is the install shape T3 Code can
-  update; `~/.local/bin` is ahead of `/mise/shims` on PATH so a stale shim can
-  never shadow it.
+  mise tooling in `/mise`, and npm-global/agent-installed tooling in `~/.local`.
+  OpenCode and T3 Code are installed there (`~/.local/bin/opencode`,
+  `~/.local/bin/t3`) on first boot so they persist across rebuilds; `~/.local/bin`
+  is ahead of `/mise/shims` on PATH so a stale shim can never shadow them.
+- **First boot is ordered and needs network.** The entrypoint runs a bounded
+  synchronous `mise install` first (`MISE_SYNC_TIMEOUT` default 120s, TERM +
+  15s kill-after, non-fatal), then installs OpenCode via npm into `~/.local`,
+  then installs T3 Code via npm (staged/validated/rolled back; skipped when
+  `T3_CHANNEL` is set), renders the agent-rules tooling block once, and only
+  then starts sshd/OpenCode/T3. If the sync mise install fails or times out, it
+  leaves `/tmp/codecontainer-mise-provisioning` (wiped on next start), startup
+  continues, and a background retry runs with `MISE_INSTALL_TIMEOUT` default
+  1800s (TERM + 30s kill-after). The marker is `pending` during retry, clears on
+  sync/retry success, or becomes `failed` if the retry also fails; manual
+  `mise install` does not remove it itself, and stale markers are cleared at
+  startup before the install guards. While pending, `tooling` adds a progress
+  note and `doctor` WARNs in progress; while failed, `tooling` adds remediation
+  and `doctor` still compares configured mise tools against installed ones
+  (PASS noting a stale failed marker when complete, WARN with missing tools and
+  restart/remove-marker remediation otherwise). The
+  first `t3 serve` also downloads the T3 runtime from GitHub into the persisted
+  `/root/.t3code` mount, so offline first boot has no T3 runtime until network
+  returns. Later boots are fast (already-installed mise tools are skipped;
+  `latest` T3 keeps a matching stable install; mismatches are staged with
+  rollback). `MISE_AUTO_INSTALL=0` skips sync install, background retry and
+  upgrade. Automatic `mise up` is opt-in (`MISE_AUTO_UPGRADE=1`, default `0`)
+  and can run in the background after startup including first boot (after any
+  retry), with `MISE_UPGRADE_TIMEOUT` 900s plus 30s kill-after. The compose
+  healthcheck uses `start_period: 1800s` for this provisioning window (bounded
+  installs worst case ~1185s plus the first T3 runtime download).
+- **Updating tools does not need a rebuild.** mise-managed tools (Go, Rust,
+  gopls/dlv/goimports, rust-analyzer, uv, bun, deno, Typst, Lua/JS/TS LSPs and
+  JS CLIs) update with `mise up` inside the container for all tools, or a
+  backend-qualified key for one tool (`mise up aqua:astral-sh/uv`,
+  `mise up npm:pnpm`, `mise up go:golang.org/x/tools/gopls`; `mise up uv` is a
+  no-op). Automatic background upgrade on boot is opt-in
+  (`MISE_AUTO_UPGRADE=1`, default `0`). T3 and OpenCode update with
+  `npm install -g --prefix ~/.local <pkg>@latest` (OpenCode also via Settings →
+  Providers). Rebuilds are only for the base image, apt packages/security
+  updates, Node, Playwright + browsers, clangd, screens/X plumbing and helper
+  scripts.
 - **`AGENTS.md` tracks the image until you edit it.** Rules are re-seeded when
   a new image ships them, but a copy you edited is never clobbered. To take the
   image's version back, delete the file and restart. The generated toolchain
   block is refreshed in place either way.
-- **`t3 update` inside the container is temporary.** T3 self-updates with npm
-  into `/usr/local`, which is the image layer — the newer build is live until
-  the next rebuild and then silently reverts. Prefer rebuilding, or set
-  `T3_CHANNEL=latest` (the entrypoint runs `npx -y t3@latest`, slower to boot
-  but no rebuild). The same applies to a "Server update available" prompt in
-  T3: it works, it just doesn't survive a rebuild.
+- **`t3 update` is not the update path for the npm install.** It downloads a
+  new runtime binary into `$T3CODE_HOME/runtime/versions/<version>` (on the
+  persisted `/root/.t3code` mount) and repoints standalone launchers, but with
+  the npm-global launcher it only prints the new runtime's path; the `t3`
+  command stays on its npm package version after restart. Update durably with
+  `npm install -g --prefix ~/.local t3@latest`, or set `T3_CHANNEL=latest`
+  (the entrypoint runs `npx -y t3@latest`, slower to boot, no rebuild). T3's
+  in-app server self-update is for standalone/boot-service installs and is not
+  offered for this npm launcher.
 - **`yq` is the Python/jq wrapper**, not mikefarah's Go build: `yq '.key' file`
   works, `yq e '.'` does not.
 - **Output on a shared share is owned by `root`.** The container runs as root;

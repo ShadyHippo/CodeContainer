@@ -33,6 +33,7 @@ default_repo() {
 
 REPO_DIR="${REPO_DIR:-$(default_repo)}"
 IMAGE="${IMAGE:-ghcr.io/shadyhippo/codecontainer}"
+T3_VERSION="${T3_VERSION:-latest}"
 DEPLOY_NAME="${DEPLOY_NAME:-codecontainer}"
 DEPLOY_URL="${DEPLOY_URL:-http://docker-deploy:9000}"
 DELAY="${DELAY:-120}"
@@ -56,7 +57,7 @@ ship - verify, build, push and deploy this container
   ship --reap          prune superseded local images and exit
   ship --delay N       seconds to wait before deploying (default 120)
 
-Environment: IMAGE, DEPLOY_NAME, DEPLOY_URL, DELAY, STATE_DIR, KEEP_SHA
+Environment: IMAGE, T3_VERSION, DEPLOY_NAME, DEPLOY_URL, DELAY, STATE_DIR, KEEP_SHA
 EOF
 }
 
@@ -188,6 +189,7 @@ printf 'ship: building (this is the slow part, log: %s)\n' "$BUILD_LOG"
 build() {
   buildah bud \
     --build-arg "GIT_SHA=${sha}" \
+    --build-arg "T3_VERSION=${T3_VERSION}" \
     -t "${IMAGE}:${sha}" \
     -t "${IMAGE}:latest" \
     "$REPO_DIR"
@@ -196,6 +198,7 @@ if ! build >>"$BUILD_LOG" 2>&1; then
   printf 'ship: build failed under the default isolation, retrying with chroot\n' >&2
   if ! buildah bud --isolation chroot \
       --build-arg "GIT_SHA=${sha}" \
+      --build-arg "T3_VERSION=${T3_VERSION}" \
       -t "${IMAGE}:${sha}" \
       -t "${IMAGE}:latest" \
       "$REPO_DIR" >>"$BUILD_LOG" 2>&1; then

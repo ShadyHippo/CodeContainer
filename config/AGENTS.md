@@ -266,6 +266,49 @@ or availability. Do verify a capability when the task depends on it
 (`ffmpeg -encoders`, VAAPI/GPU presence, browser sandbox): installed does not
 mean supported.
 
+The image bakes only the control plane and system stack (node/npm, Python 3.14,
+the C/C++ toolchain, clangd, Playwright + `/ms-playwright`, ffmpeg/ffmpeg-vmaf,
+buildah, the apt stack and screens/X plumbing). Fast-moving tooling lives in
+bind mounts and is provisioned/updated without rebuilding the container:
+
+- **mise (`/mise`)**: Rust, Go, gopls/goimports/dlv, rust-analyzer, uv, bun,
+  deno, typst, lua-language-server, and Node JS tooling/LSPs (pnpm, yarn,
+  TypeScript/tsc, tsx, ESLint, Prettier, typescript-language-server, pyright,
+  bash/yaml/json/html/css/tailwindcss/dockerfile language servers) install from
+  `/etc/mise/config.toml` in a bounded synchronous bootstrap first on boot
+  (`MISE_SYNC_TIMEOUT` default 120s, non-fatal; failures leave a `pending`
+  marker and retry in the background with `MISE_INSTALL_TIMEOUT`; success
+  clears it, a failed retry writes `failed`, and startup clears stale
+  markers). Running `mise install` manually does not clear the marker itself;
+  the next successful sync/retry or restart does. The rules block notes when
+  provisioning is pending or failed (`tooling`) and `doctor` WARNs then plus
+  compares configured global mise tools against installed ones and lists
+  missing tools (a failed marker with everything installed is PASS with a
+  stale-marker note; doctor never removes the marker). Update manually
+  with plain `mise up` (all tools) or a backend-qualified single key
+  (`mise up aqua:astral-sh/uv`, `mise up npm:pnpm`,
+  `mise up go:golang.org/x/tools/gopls`; `mise up uv` is a no-op). Automatic
+  `mise up` on boot is opt-in and off by default (`MISE_AUTO_UPGRADE=1`
+  enables, including first boot after any retry; `MISE_AUTO_INSTALL=0` skips
+  sync install, retry and upgrade). `mise ls` lists tools (use `MISE_OFFLINE=1`
+  for no-network checks).
+- **npm-global (`~/.local`)**: OpenCode, T3 Code and anything you install with
+  `npm install -g` persist across rebuilds. Update T3 with
+  `npm install -g --prefix ~/.local t3@latest`; its first `t3 serve` downloads
+  the runtime into `~/.t3code/runtime` (also persisted). First-boot/mismatch T3
+  installs are staged, validated, and rolled back on failure; startup recovers
+  the newest backup (including a package-only backup from a kill between
+  package and bin moves, reconstructing `bin/t3` from package.json when needed)
+  and rolls back to the retained backup if validation fails, then prunes stale
+  work dirs. `latest`
+  requires a stable release (replacing an installed nightly/preview prerelease),
+  while an explicitly changed `T3_VERSION` is reconciled. `t3 update` only
+  downloads a runtime under `~/.t3code` and does not replace the npm launcher;
+  `T3_CHANNEL` overrides via `npx` and skips the T3 install.
+- **Rebuilds** are for the base image, apt packages/security updates, Node,
+  Playwright + browsers, clangd, screens/X plumbing and helper scripts — not
+  for a tool version.
+
 Per-project runtimes come from mise. Pin with `mise.toml` at the project root
 (or an existing `.tool-versions`) and keep it in version control — never
 gitignore it:
@@ -283,11 +326,17 @@ Anything added at runtime must land in a **persistent** location or vanish on
 rebuild:
 
 - **Node/JS:** `npm install -g <pkg>` — `NPM_CONFIG_PREFIX` is `~/.local`
-  (bind-mounted, on `PATH`). Project-local deps go in the project dir.
+  (bind-mounted, on `PATH`; OpenCode and T3 Code live there too). Project-local
+  deps go in the project dir.
 - **Python:** a venv inside the project (`uv venv && uv pip install ...`).
   System pip is locked (`PIP_REQUIRE_VIRTUALENV=1`). Use `uv run` / `uvx` for
-  throwaway tooling, subject to the package-trust rules below.
-- **Rust/Go/Java/.NET:** `mise use ...` — pins into `/mise` (bind-mounted).
+  throwaway tooling, subject to the package-trust rules below. `uv` itself is
+  mise-managed (installed on first boot; update with plain `mise up` or
+  `mise up aqua:astral-sh/uv`).
+- **Rust/Go/Java/.NET and other mise tools:** `mise use ...` — pins into `/mise`
+  (bind-mounted). System-wide mise tools update with plain `mise up` or a
+  backend-qualified key (`mise up npm:pnpm`, `mise up go:golang.org/x/tools/gopls`);
+  `mise up <bare-name>` is a no-op for backend-qualified keys.
 - **Other binaries:** `~/.local/bin` or the project dir (durable and on `PATH`).
 - **`apt-get install`:** fine for "right now", but lands in the container layer
   and is **not** durable. Prefer the routes above.

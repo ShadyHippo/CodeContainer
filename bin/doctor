@@ -25,6 +25,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -48,8 +49,19 @@ def check(group: str, name: str) -> Callable[[CheckFn], CheckFn]:
 # ------------------------------------------------------------------ helpers
 
 
-def run(cmd: Sequence[str], timeout: float = TIMEOUT) -> Tuple[Optional[int], str, str]:
-    """Run cmd with no stdin and no controlling terminal. rc is None on error/timeout."""
+def run(
+    cmd: Sequence[str],
+    timeout: float = TIMEOUT,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[int], str, str]:
+    """Run cmd with no stdin and no controlling terminal. rc is None on error/timeout.
+
+    env adds/overrides variables on top of the current environment (used to
+    force mise offline for read-only checks)."""
+    merged_env = None
+    if env is not None:
+        merged_env = os.environ.copy()
+        merged_env.update(env)
     try:
         proc = subprocess.Popen(
             list(cmd),
@@ -59,6 +71,7 @@ def run(cmd: Sequence[str], timeout: float = TIMEOUT) -> Tuple[Optional[int], st
             start_new_session=True,
             encoding="utf-8",
             errors="replace",
+            env=merged_env,
         )
     except OSError as error:
         return None, "", str(error)
@@ -209,8 +222,8 @@ def gib(n: int) -> float:
 
 # ---------------------------------------------------------------- binaries
 
-# Order follows the documented toolchain. These are installed in the image (or
-# baked via mise) and expected on PATH.
+# Order follows the documented toolchain. These are installed in the image or
+# provisioned by mise on first boot, and expected on PATH.
 BINARIES = [
     "python3",
     "node",
@@ -244,9 +257,22 @@ BINARIES = [
     "redis-server",
     "sqlite3",
 ]
-# Go, Java and Rust are provisioned by mise on boot; missing them is a warning,
-# not a broken image (a project can also install its own toolchain).
-OPTIONAL_BINARIES = {"go", "java", "cargo", "rustc"}
+# Go, Rust, the Go tools and the JS tooling are provisioned by system mise on
+# first boot; Java is per-project only (not in /etc/mise/config.toml), so its
+# message points at `mise use`. Missing optional tools are warnings, not a
+# broken image (a project can also install its own toolchain). Node/npm/python
+# and other baked tools stay required.
+OPTIONAL_BINARIES = {
+    "go",
+    "java",
+    "cargo",
+    "rustc",
+    "pnpm",
+    "bun",
+    "deno",
+    "typst",
+}
+PROJECT_MISE_BINARIES = {"java"}
 
 
 def make_binary_check(name: str) -> CheckFn:
@@ -257,6 +283,8 @@ def make_binary_check(name: str) -> CheckFn:
         if found:
             return PASS, found
         if optional:
+            if name in PROJECT_MISE_BINARIES:
+                return WARN, "not on PATH (per-project mise tool; add with `mise use java@21`)"
             return WARN, "not on PATH (mise-managed; check `mise install`)"
         return FAIL, "not found on PATH"
 
@@ -265,6 +293,174 @@ def make_binary_check(name: str) -> CheckFn:
 
 for _name in BINARIES:
     check("binaries", _name)(make_binary_check(_name))
+
+
+# ---------------------------------------------------------------------- mise
+
+
+@check("mise", "mise")
+def mise_binary() -> Result:
+    exe = shutil.which("mise")
+    if not exe:
+        return FAIL, "mise not found on PATH"
+    rc, out, err = run([exe, "--version"])
+    if rc != 0:
+        return FAIL, f"mise --version failed: {first_line(err) or f'exit {rc}'}"
+    return PASS, first_line(out) or exe
+
+
+@check("mise", "data-dir")
+def mise_data_dir() -> Result:
+    raw = os.environ.get("MISE_DATA_DIR", "").strip()
+    path = Path(os.path.expanduser(raw)) if raw else Path("/mise")
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return WARN, f"{path} not found (mise tools install here; check the bind mount)"
+    except OSError as error:
+        return WARN, f"cannot inspect {path}: {error}"
+    if not stat.S_ISDIR(st.st_mode):
+        return WARN, f"{path} is not a directory"
+    if not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+        return WARN, f"{path} is not writable (mise install will fail)"
+    if not os.path.ismount(path):
+        return WARN, (
+            f"{path} is writable but not a mountpoint "
+            "(bind mount missing? mise tools would not survive a rebuild)"
+        )
+    return PASS, f"{path} writable (mount)"
+
+
+def provisioning_marker() -> Path:
+    raw = os.environ.get("MISE_PROVISIONING_MARKER", "").strip()
+    return Path(os.path.expanduser(raw)) if raw else Path("/tmp/codecontainer-mise-provisioning")
+
+
+def provisioning_marker_state() -> Optional[str]:
+    """Return 'pending', 'failed', or None (no marker)."""
+    marker = provisioning_marker()
+    try:
+        if not marker.exists():
+            return None
+    except OSError:
+        return None
+    try:
+        text = marker.read_text(errors="replace").strip().lower()
+    except OSError:
+        return "pending"
+    return "failed" if text == "failed" else "pending"
+
+
+def mise_global_config_paths() -> List[Path]:
+    """Active mise global configs (system + user-global), honoring mise env overrides."""
+    paths: List[Path] = []
+    sys_raw = os.environ.get("MISE_SYSTEM_CONFIG_FILE", "").strip()
+    paths.append(Path(os.path.expanduser(sys_raw)) if sys_raw else Path("/etc/mise/config.toml"))
+
+    global_override = ""
+    for key in ("MISE_GLOBAL_CONFIG_FILE", "MISE_CONFIG_FILE"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            global_override = value
+            break
+    if global_override:
+        paths.append(Path(os.path.expanduser(global_override)))
+    else:
+        cfg_dir = os.environ.get("MISE_CONFIG_DIR", "").strip()
+        if cfg_dir:
+            paths.append(Path(os.path.expanduser(cfg_dir)) / "config.toml")
+        else:
+            xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+            base = Path(os.path.expanduser(xdg)) if xdg else Path.home() / ".config"
+            paths.append(base / "mise" / "config.toml")
+    return paths
+
+
+def mise_expected_tools() -> Tuple[set, List[str]]:
+    expected: set = set()
+    errors: List[str] = []
+    for path in mise_global_config_paths():
+        try:
+            with open(path, "rb") as fh:
+                data = tomllib.load(fh)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            errors.append(f"{path}: {error}")
+            continue
+        except ValueError as error:  # includes tomllib.TOMLDecodeError
+            errors.append(f"{path}: invalid TOML ({error})")
+            continue
+        tools = data.get("tools")
+        if isinstance(tools, dict):
+            expected.update(str(key) for key in tools.keys())
+    return expected, errors
+
+
+@check("mise", "tools")
+def mise_tools() -> Result:
+    state = provisioning_marker_state()
+    marker = provisioning_marker()
+    if state == "pending":
+        return WARN, (
+            f"mise provisioning still in progress (marker {marker}); "
+            "mise-managed tools may appear shortly"
+        )
+    failed_prefix = (
+        f"mise provisioning failed or timed out (marker {marker}); "
+        if state == "failed"
+        else ""
+    )
+    expected, errors = mise_expected_tools()
+    if errors:
+        return WARN, failed_prefix + "cannot read mise config: " + "; ".join(errors)
+    if not expected:
+        return WARN, failed_prefix + "no mise tools configured in the active global config(s)"
+    exe = shutil.which("mise")
+    if not exe:
+        return WARN, failed_prefix + "mise not on PATH"
+    # MISE_OFFLINE=1 + --installed keeps this check local and network-free:
+    # plain `mise ls --json` may resolve latest versions over the network.
+    rc, out, err = run(
+        [exe, "ls", "--global", "--installed", "--json"],
+        timeout=5,
+        env={"MISE_OFFLINE": "1"},
+    )
+    if rc != 0:
+        return WARN, failed_prefix + f"mise ls failed: {first_line(err) or f'exit {rc}'}"
+    try:
+        data = json.loads(out)
+    except ValueError as error:
+        return WARN, failed_prefix + f"cannot parse mise ls output: {error}"
+    if not isinstance(data, dict):
+        return WARN, failed_prefix + "mise ls returned unexpected JSON"
+    installed: set = set()
+    for key, entries in data.items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("installed"):
+                installed.add(str(key))
+                break
+    missing = sorted(expected - installed)
+    matched = len(expected) - len(missing)
+    if missing:
+        shown = ", ".join(missing[:5])
+        if len(missing) > 5:
+            shown += f", +{len(missing) - 5} more"
+        detail = (
+            f"{matched}/{len(expected)} configured mise tools installed; "
+            f"missing: {shown}"
+        )
+        if state == "failed":
+            detail += "; run `mise install`, then restart container (or remove marker)"
+        return WARN, failed_prefix + detail
+    if state == "failed":
+        return PASS, (
+            f"{len(expected)}/{len(expected)} configured mise tools installed; "
+            "failed provisioning marker is stale (clears on next restart or when removed)"
+        )
+    return PASS, f"{len(expected)}/{len(expected)} configured mise tools installed"
 
 
 # ------------------------------------------------------------ screens subsystem

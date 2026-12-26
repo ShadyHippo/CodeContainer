@@ -207,12 +207,16 @@ version - never edit the image for that.
 ## Troubleshooting
 
 Run `doctor` (or `doctor --json`) for read-only, grouped PASS/WARN/FAIL checks
-of binaries, screens (X tools, `xauth` and `-ac` fallback warnings, state-dir
-ownership/mode, hardened `spaces.json` read, daemon ping, `BASH_ENV` hook), MCP
-registration, browser (`setpriv`, legacy `browser` wrapper account, per-space
-uid range from `CODECONTAINER_BROWSER_UID_BASE`), media/VMAF, GPU, buildah,
-SSH, resources and environment; it exits non-zero only on FAIL. Check `screens
-list [--json]`, `opencode mcp list` / `/mcps`, and `desktop status`.
+of binaries (mise-provisioned tools only WARN when absent; Java is per-project),
+mise (binary, writable `/mise` mountpoint, provisioning marker state, offline
+expected-vs-installed tool completeness with missing tools listed; failed
+marker still checks completeness and notes stale marker when complete),
+screens (X tools, `xauth` and `-ac` fallback warnings,
+state-dir ownership/mode, hardened `spaces.json` read, daemon ping, `BASH_ENV`
+hook), MCP registration, browser (`setpriv`, legacy `browser` wrapper account,
+per-space uid range from `CODECONTAINER_BROWSER_UID_BASE`), media/VMAF, GPU,
+buildah, SSH, resources and environment; it exits non-zero only on FAIL. Check
+`screens list [--json]`, `opencode mcp list` / `/mcps`, and `desktop status`.
 
 If the desktop tools are missing, verify `mcp.servers.desktop` in
 `~/.config/opencode/opencode.jsonc` and `/usr/local/bin/desktop-mcp --help`;

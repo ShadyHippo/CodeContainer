@@ -14,38 +14,6 @@
 #    - caches that matter live in volumes, not in the image                   #
 #    - no docker socket, no DinD: agents run processes against 30000-30099    #
 # =============================================================================
-# Build stage: the Go LSP / debug tools.
-#
-# Go itself is deliberately NOT in the final image - agents get it from mise
-# per project. But gopls/dlv/goimports are useful everywhere, so compile them
-# once here and copy the binaries across. They go to /usr/local/bin, NOT
-# /root/go/bin, because /root/go is a bind mount at runtime and would hide them.
-# =============================================================================
-FROM ubuntu:26.04 AS gotools
-# builder stages do not inherit the final stage's ENV
-ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
-ARG GO_VERSION=latest
-RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl; \
-    ARCH="$(dpkg --print-architecture)"; \
-    case "$ARCH" in amd64) GARCH=amd64 ;; arm64) GARCH=arm64 ;; *) exit 1 ;; esac; \
-    ver="${GO_VERSION}"; \
-    if [ "$ver" = "latest" ]; then \
-      curl -fsSLo /tmp/gover 'https://go.dev/VERSION?m=text'; \
-      ver="$(head -n1 /tmp/gover)"; \
-      rm -f /tmp/gover; \
-    fi; \
-    curl -fsSLo /tmp/go.tgz "https://go.dev/dl/${ver}.linux-${GARCH}.tar.gz"; \
-    tar -C /usr/local -xzf /tmp/go.tgz; \
-    rm -f /tmp/go.tgz; \
-    mkdir -p /out; \
-    GOBIN=/out /usr/local/go/bin/go install golang.org/x/tools/gopls@latest; \
-    GOBIN=/out /usr/local/go/bin/go install golang.org/x/tools/cmd/goimports@latest; \
-    GOBIN=/out /usr/local/go/bin/go install github.com/go-delve/delve/cmd/dlv@latest; \
-    ls -l /out
-
-###############################################################################
 # Build stage: libvmaf + a score-only ffmpeg for audit metrics.
 #
 # The distro ffmpeg is built without --enable-libvmaf, so it cannot score VMAF
@@ -119,14 +87,12 @@ LABEL org.opencontainers.image.title="CodeContainer" \
 
 # --- pinnable versions (override with --build-arg) ---------------------------
 ARG NODE_MAJOR=24
-ARG T3_VERSION=latest
 ARG PLAYWRIGHT_BROWSERS="chromium firefox"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=en_US.UTF-8 \
     LC_ALL=en_US.UTF-8 \
     TZ=UTC \
-    T3_VERSION=${T3_VERSION} \
     HOME=/root \
     TERM=xterm-256color \
     EDITOR=nvim \
@@ -269,10 +235,14 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /var/cache/apt/*
 
 # =============================================================================
-# 2. Node.js + global JS tooling / LSPs
+# 2. Node.js + global Playwright CLI
+#    Node is the container's control plane. Playwright stays baked so its npm
+#    package and /ms-playwright browser builds move in lockstep with section 5.
+#    T3 Code and all other JS tooling/LSPs are deliberately NOT installed here:
+#    T3 is npm-global in ~/.local (entrypoint first boot), the rest come from
+#    mise (config/mise.toml) into the /mise bind mount - no rebuilds to update.
 # =============================================================================
 ARG NODE_MAJOR
-ARG T3_VERSION
 RUN set -eux; \
     ARCH="$(dpkg --print-architecture)"; \
     case "$ARCH" in \
@@ -289,51 +259,19 @@ RUN set -eux; \
         --exclude=CHANGELOG.md --exclude=LICENSE --exclude=README.md; \
     rm -f /tmp/node.tar.xz; \
     node --version; npm --version; \
-    npm install -g --no-fund --no-audit \
-        "t3@${T3_VERSION}" \
-        pnpm@latest yarn@latest \
-        typescript@latest tsx@latest \
-        eslint@latest prettier@latest \
-        typescript-language-server@latest \
-        pyright@latest \
-        bash-language-server@latest \
-        yaml-language-server@latest \
-        vscode-langservers-extracted@latest \
-        dockerfile-language-server-nodejs@latest \
-        @tailwindcss/language-server@latest \
-        playwright@latest; \
+    npm install -g --no-fund --no-audit playwright@latest; \
     npm cache clean --force; \
     rm -rf /root/.npm /tmp/*
 
 # =============================================================================
-# 3. Go LSP / debug tools  (compiled in the gotools stage above)
-#    Go itself comes from mise, per project.
+# 3. VMAF ffmpeg from the vmaf stage
 # =============================================================================
-COPY --from=gotools /out/gopls /out/goimports /out/dlv /usr/local/bin/
 COPY --from=vmaf /out/bin/ffmpeg-vmaf /usr/local/bin/ffmpeg-vmaf
 COPY --from=vmaf /out/lib/ /usr/local/lib/
 COPY --from=vmaf /out/share/vmaf_v0.6.1.json /usr/local/share/vmaf/vmaf_v0.6.1.json
 
 # =============================================================================
-# 4. Rust -> mise. Only rust-analyzer is kept here, so Rust LSP support does not
-#    depend on a project having a mise config.
-# =============================================================================
-RUN set -eux; \
-    ARCH="$(dpkg --print-architecture)"; \
-    case "$ARCH" in \
-      amd64) RA=x86_64-unknown-linux-gnu ;; \
-      arm64) RA=aarch64-unknown-linux-gnu ;; \
-      *) echo "unsupported arch: $ARCH" >&2; exit 1 ;; \
-    esac; \
-    curl -fsSLo /tmp/ra.gz \
-      "https://github.com/rust-lang/rust-analyzer/releases/latest/download/rust-analyzer-${RA}.gz"; \
-    gunzip -c /tmp/ra.gz > /usr/local/bin/rust-analyzer; \
-    chmod 0755 /usr/local/bin/rust-analyzer; \
-    rm -f /tmp/ra.gz; \
-    rust-analyzer --version
-
-# =============================================================================
-# 5. mise  (owns rust / go / dotnet per project; MISE_DATA_DIR is a bind mount)
+# 4. mise  (owns Rust/Go/LSP/CLI tool provisioning; MISE_DATA_DIR is a bind mount)
 # =============================================================================
 RUN set -eux; \
     curl -fsSL https://mise.run | sh; \
@@ -341,32 +279,13 @@ RUN set -eux; \
     rm -rf "${HOME}/.local/bin/mise" "${HOME}/.local/share/mise" "${HOME}/.config/mise"; \
     mise --version
 
-# System-wide defaults: what `mise install` populates on first boot. The data dir
-# is a bind mount, so this is a TEMPLATE, not the installed toolchain.
-COPY config/storage.conf /etc/containers/storage.conf
-COPY config/mise.toml /etc/mise/config.toml
+# The system-wide config template (/etc/mise/config.toml) and buildah storage
+# config are copied later in section 7, after Playwright/browser layers, so
+# editing them during development does not invalidate the browser build.
 
 # =============================================================================
-# 6. Python extras (uv) + Bun + Deno
-# =============================================================================
-RUN set -eux; \
-    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh; \
-    uv --version; \
-    rm -rf /root/.cache/uv
-
-RUN set -eux; \
-    export BUN_INSTALL=/usr/local; \
-    curl -fsSL https://bun.sh/install | bash; \
-    bun --version; \
-    rm -rf /root/.bun/install/cache
-
-RUN set -eux; \
-    export DENO_INSTALL=/usr/local; \
-    curl -fsSL https://deno.land/install.sh | sh -s -- -y; \
-    deno --version
-
-# =============================================================================
-# 7. Playwright browsers (chromium + firefox) into the image
+# 5. Playwright browsers (chromium + firefox) into the image
+#    Keep in lockstep with the pinned playwright@latest CLI in section 2.
 # =============================================================================
 ARG PLAYWRIGHT_BROWSERS
 RUN set -eux; \
@@ -376,44 +295,37 @@ RUN set -eux; \
     rm -rf /tmp/*
 
 # =============================================================================
-# 8. Typst (prebuilt, for markdown -> pdf without a 4GB TeX install)
-# =============================================================================
-RUN set -eux; \
-    ARCH="$(dpkg --print-architecture)"; \
-    case "$ARCH" in \
-      amd64) TARCH=x86_64-unknown-linux-musl ;; \
-      arm64) TARCH=aarch64-unknown-linux-musl ;; \
-      *) exit 1 ;; \
-    esac; \
-    curl -fsSLo /tmp/typst.tar.xz \
-        "https://github.com/typst/typst/releases/latest/download/typst-${TARCH}.tar.xz"; \
-    tar -xJf /tmp/typst.tar.xz -C /tmp; \
-    install -m 0755 /tmp/typst-${TARCH}/typst /usr/local/bin/typst; \
-    rm -rf /tmp/typst*; \
-    typst --version
-
-# =============================================================================
-# 9. OpenCode is deliberately NOT installed here.
+# 6. T3 Code and OpenCode are deliberately NOT installed here.
 #
-# T3 Code drives provider CLIs and can only one-click update installs it
-# recognises. A mise-managed copy looks "manual" to it - it reports the update
-# but cannot perform it - so OpenCode is installed the way T3 expects a provider
-# CLI to be: npm-global into ~/.local (a bind mount, and first on PATH above).
-#
-# The entrypoint fills that install on first boot; after that "Update now" in
-# Settings > Providers is the update path, and it survives rebuilds.
-#
-# Channel is OPENCODE_CHANNEL (default: latest).
+# Both are npm-global into ~/.local (a bind mount, first on PATH), installed by
+# the entrypoint on first boot:
+#   * OpenCode - T3 Code drives provider CLIs and can only one-click update
+#     installs it recognises. A mise-managed copy looks "manual" to it - it
+#     reports the update but cannot perform it - so OpenCode is installed the
+#     way T3 expects a provider CLI to be: npm-global into ~/.local. After that
+#     "Update now" in Settings > Providers is the update path, and it survives
+#     rebuilds. Channel: OPENCODE_CHANNEL (default: latest).
+#   * T3 Code - installed as t3@T3_VERSION into the same persistent prefix, so
+#     npm updates survive rebuilds/restarts. T3_CHANNEL overrides the launch
+#     command at runtime (npx) and skips the first-boot install.
+# T3_VERSION (ARG/ENV near the end) is the first-boot npm spec, not a build-time
+# install. Explicit changed versions are staged/validated/rolled back safely;
+# `latest` always requires a stable release (an installed prerelease is
+# replaced with stable), and first `t3 serve` downloads the runtime binary.
 # =============================================================================
 
 # =============================================================================
-# 10. Shell / git defaults + helper scripts
+# 7. Shell / git / container config defaults + helper scripts
 # =============================================================================
 COPY config/gitconfig /etc/gitconfig
 COPY config/bashrc /etc/bash.bashrc.d-codecontainer
 COPY config/zshrc /etc/zsh/zshrc.d-codecontainer
 COPY config/AGENTS.md /etc/codecontainer/AGENTS.md
 COPY config/skills /etc/codecontainer/skills
+# System-wide defaults: these are TEMPLATES, not installed tooling. mise installs
+# its tools into the /mise bind mount on boot; storage.conf is read by buildah.
+COPY config/storage.conf /etc/containers/storage.conf
+COPY config/mise.toml /etc/mise/config.toml
 # Desktop polish: system-wide GTK/X11/openbox defaults and the IBM Plex fonts
 # installed from fonts-ibm-plex above.
 COPY config/desktop/gtk-3.0/settings.ini /etc/gtk-3.0/settings.ini
@@ -473,7 +385,7 @@ RUN set -eux; \
     git --version
 
 # =============================================================================
-# 10b. Unprivileged browser user
+# 7b. Unprivileged browser user
 #
 # The container runs as root, and root cannot use Chromium's sandbox at all:
 # Chromium refuses to start sandboxed as root, which is why the usual wrapper
@@ -504,10 +416,11 @@ RUN set -eux; \
     python3 -c 'import ast, pathlib, re, sys; q=chr(39); q2=chr(34); path=sys.argv[1]; s=pathlib.Path(path).read_text(); inline=r"python3\s+-c\s+(?:" + q + r"([^" + q + r"]*)" + q + r"|" + q2 + r"((?:\\.|[^" + q2 + r"\\])*)" + q2 + r")"; heredoc=r"python3[^\n]*<<-?\s*(?:" + q + r"|" + q2 + r")?([A-Za-z_][A-Za-z0-9_]*)(?:" + q + r"|" + q2 + r")?[^\n]*\n(.*?)\n\1(?=\s|$)"; unesc=chr(92)+chr(92)+"([" + chr(92)+chr(92)+q2+chr(36)+chr(96)+chr(92)+"n])"; blocks=[]; [blocks.append(m.group(1) if m.group(1) is not None else re.sub(unesc, chr(92)+"1", m.group(2))) for m in re.finditer(inline, s, re.S)]; [blocks.append(m.group(2)) for m in re.finditer(heredoc, s, re.S)]; [ast.parse(b, path) for b in blocks]; print("entrypoint embedded python:", len(blocks), ("block(s) OK" if blocks else "warning: none found (skipped)"))' /usr/local/bin/entrypoint.sh
 
 # =============================================================================
-# 11. Language servers, in their own layers
+# 8. Language servers, in their own layers
 #
 # Deliberately LAST: adding one of these does not invalidate the big apt layer
 # or anything after it, so a rebuild only fetches these few MB.
+# Lua, Rust, Go, JS and Tailwind language servers come from mise on first boot.
 # =============================================================================
 
 # clangd is the one LSP the VS Code extension does not bundle - it looks for the
@@ -519,25 +432,19 @@ RUN set -eux; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /var/cache/apt/*
 
-# Lua has no apt package. Official release tarball; the archive has no
-# top-level directory, so it unpacks straight into /opt.
-ARG LUA_LS_VERSION=3.19.2
-RUN set -eux; \
-    ARCH="$(dpkg --print-architecture)"; \
-    case "$ARCH" in \
-      amd64) LLS=x64 ;; \
-      arm64) LLS=arm64 ;; \
-      *) echo "unsupported arch: $ARCH" >&2; exit 1 ;; \
-    esac; \
-    mkdir -p /opt/lua-language-server; \
-    curl -fsSL "https://github.com/LuaLS/lua-language-server/releases/download/${LUA_LS_VERSION}/lua-language-server-${LUA_LS_VERSION}-linux-${LLS}.tar.gz" \
-      | tar -xz -C /opt/lua-language-server; \
-    ln -sf /opt/lua-language-server/bin/lua-language-server /usr/local/bin/lua-language-server; \
-    lua-language-server --version
-
-# Runtime-only: agent-installed npm globals land in the persisted ~/.local
-# instead of the container's writable layer (image-owned tools stay in /usr/local).
+# Runtime-only: agent-installed npm globals and the entrypoint's OpenCode/T3
+# Code installs land in the persisted ~/.local instead of the container's
+# writable layer (baked Playwright stays in /usr/local).
 ENV NPM_CONFIG_PREFIX=/root/.local
+
+# First-boot npm version/channel for persistent ~/.local/bin/t3 (entrypoint).
+# Nothing is baked into the image. Deliberately AFTER the clangd/language-server
+# layer and all other heavy layers, immediately before release identity, so
+# changing T3_VERSION only invalidates tiny trailing layers (and never apt /
+# oneAPI / Node / mise / Playwright / browsers / clangd). Override at build
+# (`--build-arg T3_VERSION=...`, also passed by bin/ship) or runtime env.
+ARG T3_VERSION=latest
+ENV T3_VERSION=${T3_VERSION}
 
 # --- release identity --------------------------------------------------------
 # `bin/ship` passes the commit it built from, and the entrypoint compares it

@@ -29,7 +29,15 @@ AUTO_PAIR="${AUTO_PAIR:-1}"
 PAIR_TTL="${PAIR_TTL:-3650d}"       # T3 has no "never"; 10 years is the practical
 PAIR_LABEL="${PAIR_LABEL:-boot}"    # equivalent, and it is overridable.
 MISE_AUTO_INSTALL="${MISE_AUTO_INSTALL:-1}"
-MISE_INSTALL_TIMEOUT="${MISE_INSTALL_TIMEOUT:-900}"
+# Opt-in: `mise up` replaces every unpinned latest tool as root, so default off.
+MISE_AUTO_UPGRADE="${MISE_AUTO_UPGRADE:-0}"
+# Short synchronous bootstrap before startup; a full install continues in the
+# background with MISE_INSTALL_TIMEOUT if this times out or fails.
+MISE_SYNC_TIMEOUT="${MISE_SYNC_TIMEOUT:-120}"
+MISE_INSTALL_TIMEOUT="${MISE_INSTALL_TIMEOUT:-1800}"
+MISE_UPGRADE_TIMEOUT="${MISE_UPGRADE_TIMEOUT:-900}"
+MISE_PROVISIONING_MARKER="${MISE_PROVISIONING_MARKER:-/tmp/codecontainer-mise-provisioning}"
+MISE_SYNC_OK=1
 PROJECTS_DIR="${PROJECTS_DIR:-/root/Projects}"
 # Demo links. The public T3 hostname usually proxies only the app port, so the
 # published preview range gets its own host - the direct LAN/mDNS name.
@@ -45,6 +53,11 @@ SSH_AUTHORIZED_KEYS_FILE="${SSH_AUTHORIZED_KEYS_FILE:-/secrets/authorized_keys}"
 export T3CODE_HOME PROJECTS_DIR
 mkdir -p "$PROJECTS_DIR" "$T3CODE_HOME"
 install -d -m 0755 "${GOPATH:-/root/go}" "${CARGO_HOME:-/usr/local/cargo}"
+
+# Clear any stale provisioning marker at startup, BEFORE the auto-install/mise
+# guards, so it can never outlive a previous run (when auto-install is disabled
+# or mise is missing). /tmp is normally wiped; env overrides need this too.
+rm -f -- "${MISE_PROVISIONING_MARKER}" 2>/dev/null || true
 
 # --- scratch hygiene ----------------------------------------------------------
 # /tmp is expected to be a bind mount to a host scratch dir (compose.yaml) so
@@ -297,7 +310,7 @@ print_pairing() {
   done
 
   local sessions
-  sessions="$(t3 auth session list --json 2>/dev/null |
+  sessions="$("${T3_CMD[@]}" auth session list --json 2>/dev/null |
     python3 -c 'import sys, json
 try:
     print(len(json.load(sys.stdin)))
@@ -314,12 +327,12 @@ except Exception:
   # ever valid. Consumed tokens are not "active", so paired devices are never
   # touched.
   local id
-  for id in $(t3 auth pairing list 2>/dev/null | grep -F "(${PAIR_LABEL})" | awk '{print $1}'); do
-    t3 auth pairing revoke "$id" >/dev/null 2>&1 && echo "[entrypoint] revoked stale pairing link ${id}"
+  for id in $("${T3_CMD[@]}" auth pairing list 2>/dev/null | grep -F "(${PAIR_LABEL})" | awk '{print $1}'); do
+    "${T3_CMD[@]}" auth pairing revoke "$id" >/dev/null 2>&1 && echo "[entrypoint] revoked stale pairing link ${id}"
   done
 
   local out url
-  if ! out="$(t3 auth pairing create \
+  if ! out="$("${T3_CMD[@]}" auth pairing create \
       --base-url "http://${PUBLIC_HOST}:${T3_PORT}" \
       --ttl "${PAIR_TTL}" --label "${PAIR_LABEL}" 2>&1)"; then
     echo "[entrypoint] could not mint a pairing link: ${out}"
@@ -346,21 +359,97 @@ except Exception:
   printf '  ============================================================\n\n'
 }
 
-# --- per-project runtimes (mise) ----------------------------------------------
-# Non-fatal and time-boxed on purpose. If the network is down the container
-# still starts with node, Python and the C toolchain from the image - it just
-# won't have rust/go until mise can fetch them. Idempotent: already-installed
-# tools are skipped in well under a second.
-prep_mise() {
+# --- toolchains (mise) --------------------------------------------------------
+# The image bakes mise itself, node, Python, the C toolchain, Playwright and the
+# apt stack. It does NOT bake the fast-moving tools: /etc/mise/config.toml lists
+# Go/Rust, gopls/goimports/dlv, rust-analyzer, uv, bun, deno, typst,
+# lua-language-server and the Node JS tooling/LSPs, provisioned into the /mise
+# bind mount on boot by `mise install`. No rebuild or redeploy needed.
+#
+# `mise install` runs synchronously before services start with a short bound
+# (MISE_SYNC_TIMEOUT, default 120s, TERM + 15s kill-after) so moved tools and
+# the rendered rules block exist before agents/T3 connect in the normal case.
+# If it fails or times out, a provisioning marker (`pending`) stays in place
+# and a full background retry (MISE_INSTALL_TIMEOUT, default 1800s) runs after
+# startup; a successful sync/retry install clears it, a failed retry writes
+# `failed`, and startup clears any stale marker before the guards. Running
+# `mise install` manually does not clear the marker itself; the next successful
+# sync/retry or a container restart does. The container still starts with node,
+# Python and the C toolchain from the image regardless. The marker is
+# /tmp-based (wiped on start) and env-overridable (MISE_PROVISIONING_MARKER)
+# for tests.
+#
+# `mise up` (which replaces every unpinned latest tool as root) is opt-in:
+# MISE_AUTO_UPGRADE=1 runs it in the background after startup (including first
+# boot, after any retry), then refreshes the tooling block. The default update
+# path is manual `mise up` in the container (no rebuild).
+mise_mark_pending() {
+  mkdir -p "$(dirname "$MISE_PROVISIONING_MARKER")" 2>/dev/null || true
+  printf 'pending\n' > "$MISE_PROVISIONING_MARKER" 2>/dev/null || true
+}
+
+mise_mark_failed() {
+  mkdir -p "$(dirname "$MISE_PROVISIONING_MARKER")" 2>/dev/null || true
+  printf 'failed\n' > "$MISE_PROVISIONING_MARKER" 2>/dev/null || true
+}
+
+mise_clear_pending() {
+  rm -f -- "$MISE_PROVISIONING_MARKER" 2>/dev/null || true
+}
+
+prep_mise_install() {
   command -v mise >/dev/null 2>&1 || return 0
   [ "${MISE_AUTO_INSTALL}" = "1" ] || return 0
 
-  if timeout "${MISE_INSTALL_TIMEOUT}" mise install >/tmp/mise-install.log 2>&1; then
-    echo "[entrypoint] mise ready: $(mise ls 2>/dev/null | wc -l) tool(s) installed"
+  MISE_SYNC_OK=0
+  mise_mark_pending
+  if timeout --signal=TERM --kill-after=15 "${MISE_SYNC_TIMEOUT}" \
+      mise install >/tmp/mise-install.log 2>&1; then
+    MISE_SYNC_OK=1
+    mise_clear_pending
+    echo "[entrypoint] mise ready: $(MISE_OFFLINE=1 mise ls --global --installed 2>/dev/null | wc -l) tool(s) installed"
   else
-    echo "[entrypoint] mise install failed or timed out - image toolchains still available"
+    echo "[entrypoint] mise sync install failed or timed out after ${MISE_SYNC_TIMEOUT}s - continuing startup; background retry pending"
     tail -3 /tmp/mise-install.log 2>/dev/null | sed 's/^/[entrypoint]   /'
   fi
+  return 0
+}
+
+# Background retry after a failed/timed-out synchronous bootstrap. Success
+# clears the marker; failure records an explicit failed state so tooling and
+# doctor report it until the next successful sync/retry install or restart
+# (a manual `mise install` does not clear the marker itself).
+prep_mise_retry() {
+  command -v mise >/dev/null 2>&1 || return 0
+  [ "${MISE_AUTO_INSTALL}" = "1" ] || return 0
+  [ "${MISE_SYNC_OK:-1}" = "1" ] && return 0
+
+  mise_mark_pending
+  if timeout --signal=TERM --kill-after=30 "${MISE_INSTALL_TIMEOUT}" \
+      mise install >/tmp/mise-install.log 2>&1; then
+    MISE_SYNC_OK=1
+    mise_clear_pending
+    echo "[entrypoint] mise ready after background retry: $(MISE_OFFLINE=1 mise ls --global --installed 2>/dev/null | wc -l) tool(s) installed"
+  else
+    mise_mark_failed
+    echo "[entrypoint] mise background retry failed or timed out - run \`mise install\` (image toolchains node/Python/C still available)"
+    tail -3 /tmp/mise-install.log 2>/dev/null | sed 's/^/[entrypoint]   /'
+  fi
+  return 0
+}
+
+prep_mise_upgrade() {
+  command -v mise >/dev/null 2>&1 || return 0
+  [ "${MISE_AUTO_INSTALL}" = "1" ] && [ "${MISE_AUTO_UPGRADE}" = "1" ] || return 0
+
+  if timeout --signal=TERM --kill-after=30 "${MISE_UPGRADE_TIMEOUT}" \
+      mise up >/tmp/mise-upgrade.log 2>&1; then
+    echo "[entrypoint] mise tools up to date"
+  else
+    echo "[entrypoint] mise up failed or timed out - keeping installed tool versions"
+    tail -3 /tmp/mise-upgrade.log 2>/dev/null | sed 's/^/[entrypoint]   /'
+  fi
+  return 0
 }
 
 banner() {
@@ -388,10 +477,10 @@ banner() {
 # --- OpenCode (npm-global in ~/.local, updated by T3 Code) --------------------
 # T3 Code only offers a working "Update now" for install kinds it can drive
 # itself (npm-global, brew, native). A mise-managed copy is classified as
-# manual: T3 shows "Update available" with no button at all, forever, because
-# `mise install` on boot never bumps a `latest` pin. So OpenCode lives where T3
-# expects a provider CLI to live - npm-global under ~/.local, a bind mount that
-# is first on PATH and survives rebuilds.
+# manual: T3 shows "Update available" with no button and cannot update it even
+# though `mise up` refreshes the tool. So OpenCode lives where T3 expects a
+# provider CLI to live - npm-global under ~/.local, a bind mount that is first
+# on PATH and survives rebuilds.
 #
 # This BLOCKS on purpose before T3 starts. T3 probes for the opencode provider
 # when it boots, and its periodic health checks do not re-scan, so an install
@@ -435,13 +524,13 @@ ensure_opencode() {
   mkdir -p "${OPENCODE_PREFIX}/lib"
   local log=/tmp/opencode-install.log
   local spec="${OPENCODE_PACKAGE}@${OPENCODE_CHANNEL:-latest}"
-  if ! timeout "${OPENCODE_INSTALL_TIMEOUT:-300}" \
+  if ! timeout --signal=TERM --kill-after=30 "${OPENCODE_INSTALL_TIMEOUT:-300}" \
     npm install -g --prefix "${OPENCODE_PREFIX}" \
       --ignore-scripts=false --allow-scripts="${OPENCODE_PACKAGE}" \
       "$spec" >"$log" 2>&1; then
     # Older npm builds reject --allow-scripts; they run lifecycle scripts anyway.
     echo "[entrypoint] npm rejected --allow-scripts, retrying without it"
-    if ! timeout "${OPENCODE_INSTALL_TIMEOUT:-300}" \
+    if ! timeout --signal=TERM --kill-after=30 "${OPENCODE_INSTALL_TIMEOUT:-300}" \
       npm install -g --prefix "${OPENCODE_PREFIX}" \
         --ignore-scripts=false "$spec" >>"$log" 2>&1; then
       echo "[entrypoint] !! opencode install failed - T3 will show it as unavailable"
@@ -452,6 +541,485 @@ ensure_opencode() {
   hash -r 2>/dev/null || true
   echo "[entrypoint] opencode ready: $(opencode --version 2>&1 | head -1)"
   return 0
+}
+
+# --- T3 Code (npm-global in ~/.local, persists across rebuilds) ---------------
+# T3 is installed into the persistent ~/.local prefix on first boot (or when
+# upgrading from an image that baked it into /usr/local). The npm package is a
+# small launcher; its runtime binary is downloaded under $T3CODE_HOME/runtime
+# (also a bind mount), so the install and the downloaded runtime both survive
+# rebuilds/restarts. `npm install -g --prefix ~/.local t3@latest` updates it
+# durably; `t3 update` only downloads a runtime and does not replace the npm
+# launcher. The baked-in-image copy is legacy only and disappears on rebuild.
+#
+# T3_CHANNEL switches this boot to `npx -y ${T3_PACKAGE}@${T3_CHANNEL}` and
+# skips ensure_t3 entirely (no first-boot install blocking an override).
+T3_PREFIX="${T3_PREFIX:-/root/.local}"
+T3_PACKAGE="${T3_PACKAGE:-t3}"
+T3_CHANNEL="${T3_CHANNEL:-}"
+T3_CMD=()
+
+t3_read_version() {  # pkg_dir -> version or empty; never fails
+  local pkg_dir="${1:-}" pkg_json
+  [ -n "$pkg_dir" ] || return 0
+  pkg_json="${pkg_dir}/package.json"
+  [ -r "$pkg_json" ] || return 0
+  sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$pkg_json" 2>/dev/null | head -n1 || true
+}
+
+t3_pkg_version() {
+  t3_read_version "${T3_PREFIX}/lib/node_modules/${T3_PACKAGE}" 2>/dev/null || true
+}
+
+t3_version_is_stable() {
+  local v="${1:-}"
+  [ -n "$v" ] || return 1
+  case "$v" in *-*) return 1 ;; esac
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  return 0
+}
+
+t3_version_matches() {  # installed requested
+  local installed="${1:-}" requested="${2:-}"
+  [ -n "$installed" ] || return 1
+  case "$requested" in
+    latest)
+      # latest means stable: an installed prerelease is always a mismatch.
+      t3_version_is_stable "$installed"
+      ;;
+    nightly|preview)
+      case "$installed" in
+        *-"$requested"|*-"$requested".*) return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *)
+      [ "$installed" = "$requested" ]
+      ;;
+  esac
+}
+
+T3_WORK_DIR=""
+_T3_RECOVER_ACTIVE=0
+_T3_RECOVER_PREFIX=""
+_T3_RECOVER_LIVE_PKG=""
+_T3_RECOVER_BACKUP=""
+_T3_RECOVER_BACKUP_PKG=""
+_T3_PKG_MOVED=0
+_T3_PKG_SWAP_STARTED=0
+_T3_BIN_SWAP_STARTED=0
+_T3_BIN_NAMES=()
+
+cleanup_t3_work() {
+  if [ -n "${T3_WORK_DIR:-}" ] && [ -d "$T3_WORK_DIR" ]; then
+    rm -rf -- "$T3_WORK_DIR" 2>/dev/null || true
+  fi
+  T3_WORK_DIR=""
+}
+
+t3_recover_swap() {
+  [ "${_T3_RECOVER_ACTIVE:-0}" = "1" ] || return 0
+  _T3_RECOVER_ACTIVE=0
+  local n p
+  if [ "${_T3_PKG_SWAP_STARTED:-0}" = "1" ] && [ -n "${_T3_RECOVER_LIVE_PKG:-}" ]; then
+    rm -rf -- "${_T3_RECOVER_LIVE_PKG}" 2>/dev/null || true
+  fi
+  if [ "${_T3_PKG_MOVED:-0}" = "1" ] && [ -n "${_T3_RECOVER_LIVE_PKG:-}" ] && [ -n "${_T3_RECOVER_BACKUP_PKG:-}" ]; then
+    mkdir -p -- "$(dirname -- "${_T3_RECOVER_LIVE_PKG}")" 2>/dev/null || true
+    mv -- "${_T3_RECOVER_BACKUP_PKG}" "${_T3_RECOVER_LIVE_PKG}" 2>/dev/null || true
+  fi
+  if [ "${_T3_BIN_SWAP_STARTED:-0}" = "1" ]; then
+    for n in "${_T3_BIN_NAMES[@]}"; do
+      rm -f -- "${_T3_RECOVER_PREFIX}/bin/${n}" 2>/dev/null || true
+    done
+  fi
+  for n in "${_T3_BIN_NAMES[@]}"; do
+    p="${_T3_RECOVER_BACKUP}/bin/${n}"
+    if [ -e "$p" ] || [ -L "$p" ]; then
+      mkdir -p -- "${_T3_RECOVER_PREFIX}/bin" 2>/dev/null || true
+      mv -- "$p" "${_T3_RECOVER_PREFIX}/bin/${n}" 2>/dev/null || true
+    fi
+  done
+  _T3_PKG_MOVED=0
+  _T3_PKG_SWAP_STARTED=0
+  _T3_BIN_SWAP_STARTED=0
+  hash -r 2>/dev/null || true
+}
+
+cleanup_t3_state() {
+  t3_recover_swap || true
+  cleanup_t3_work || true
+}
+
+t3_live_healthy() {  # prefix package
+  local prefix="$1" pkg="$2"
+  [ -x "${prefix}/bin/t3" ] \
+    && [ -d "${prefix}/lib/node_modules/${pkg}" ] \
+    && [ -r "${prefix}/lib/node_modules/${pkg}/package.json" ]
+}
+
+t3_package_bin_entries() {  # pkg_dir -> "name<TAB>target" lines from package.json bin
+  local pkg_json="${1:-}/package.json"
+  [ -r "$pkg_json" ] || return 0
+  python3 - "$pkg_json" <<'PY' 2>/dev/null || true
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    raise SystemExit(0)
+name = data.get("name")
+bins = data.get("bin")
+entries = {}
+if isinstance(bins, str) and bins and isinstance(name, str) and name:
+    entries[name.rsplit("/", 1)[-1]] = bins
+elif isinstance(bins, dict):
+    for key, value in bins.items():
+        if isinstance(key, str) and isinstance(value, str) and key and value:
+            entries[key] = value
+for key, value in entries.items():
+    print(f"{key}\t{value}")
+PY
+}
+
+t3_recovery_touch_bin() {  # work prefix name -> preserve any existing live bin before changing it
+  local work="$1" prefix="$2" name="$3"
+  local touched="${work}/touched-bins"
+  local saved="${work}/pre-recovery-bin"
+  local live="${prefix}/bin/${name}"
+  mkdir -p -- "$saved" "${prefix}/bin" 2>/dev/null || true
+  if ! grep -Fxq -- "$name" "$touched" 2>/dev/null; then
+    printf '%s\n' "$name" >> "$touched" 2>/dev/null || true
+    if [ -e "$live" ] || [ -L "$live" ]; then
+      mv -- "$live" "${saved}/${name}" 2>/dev/null || rm -f -- "$live" 2>/dev/null || true
+    fi
+  else
+    rm -f -- "$live" 2>/dev/null || true
+  fi
+}
+
+t3_recovery_rollback_bins() {  # work prefix -> undo bin changes, keep backup bins in backup
+  local work="$1" prefix="$2"
+  local touched="${work}/touched-bins"
+  local saved="${work}/pre-recovery-bin"
+  local backup_bins="${work}/backup/bin"
+  local name live
+  [ -r "$touched" ] || return 0
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    live="${prefix}/bin/${name}"
+    if [ -e "$live" ] || [ -L "$live" ]; then
+      mkdir -p -- "$backup_bins" 2>/dev/null || true
+      if [ -e "${backup_bins}/${name}" ] || [ -L "${backup_bins}/${name}" ]; then
+        rm -f -- "$live" 2>/dev/null || true
+      else
+        mv -- "$live" "${backup_bins}/${name}" 2>/dev/null || rm -f -- "$live" 2>/dev/null || true
+      fi
+    fi
+    if [ -e "${saved}/${name}" ] || [ -L "${saved}/${name}" ]; then
+      mkdir -p -- "${prefix}/bin" 2>/dev/null || true
+      mv -- "${saved}/${name}" "$live" 2>/dev/null || true
+    fi
+  done < "$touched"
+}
+
+# Recover from SIGKILL/OOM mid T3 swap: work dirs are hidden ${T3_PREFIX}/.t3-work.*
+# directories with a backup package (backup/lib/node_modules/<pkg>/package.json;
+# backup/bin entries may be absent if the kill landed between moving the package
+# and the bin links). Restore the newest recoverable backup if the live install
+# is missing/broken, reconstructing bin links from package.json when needed;
+# prune stale work dirs once live is healthy. Never touches any other path
+# under ${T3_PREFIX}.
+recover_t3_workdirs() {
+  local prefix="${T3_PREFIX:-/root/.local}"
+  local pkg="${T3_PACKAGE:-t3}"
+  local live_pkg="${prefix}/lib/node_modules/${pkg}"
+  local work backup_pkg mtime best="" best_mtime=0
+  local live_ok=0 ver=""
+  [ -d "$prefix" ] || return 0
+
+  if t3_live_healthy "$prefix" "$pkg"; then
+    live_ok=1
+  fi
+
+  if [ "$live_ok" = 0 ]; then
+    for work in "${prefix}"/.t3-work.*; do
+      [ -d "$work" ] && [ ! -L "$work" ] || continue
+      backup_pkg="${work}/backup/lib/node_modules/${pkg}"
+      if [ -d "$backup_pkg" ] && [ -r "${backup_pkg}/package.json" ]; then
+        mtime="$(stat -c '%Y' "${work}/backup" 2>/dev/null || echo 0)"
+        case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
+        if [ -z "$best" ] || [ "$mtime" -gt "$best_mtime" ]; then
+          best="$work"
+          best_mtime="$mtime"
+        fi
+      else
+        echo "[entrypoint] ignoring incomplete t3 recovery backup: ${work}"
+      fi
+    done
+  fi
+
+  if [ "$live_ok" = 0 ] && [ -n "$best" ]; then
+    local best_backup_pkg="${best}/backup/lib/node_modules/${pkg}"
+    local pre_pkg="${best}/pre-recovery-pkg"
+    local bin_failed=0 name target
+    local bin
+
+    mkdir -p -- "$(dirname -- "$live_pkg")" "${prefix}/bin" 2>/dev/null || true
+    if [ -e "$live_pkg" ] || [ -L "$live_pkg" ]; then
+      if ! mv -- "$live_pkg" "$pre_pkg" 2>/dev/null; then
+        echo "[entrypoint] !! could not move existing t3 package aside for recovery; leaving workdir for inspection"
+        return 0
+      fi
+    fi
+    if ! mv -- "$best_backup_pkg" "$live_pkg" 2>/dev/null; then
+      if [ -e "$pre_pkg" ] || [ -L "$pre_pkg" ]; then
+        mv -- "$pre_pkg" "$live_pkg" 2>/dev/null || true
+      fi
+      echo "[entrypoint] !! could not move t3 backup into live path; leaving workdir for inspection"
+      return 0
+    fi
+
+    # Restore saved bin entries first, if the backup had them.
+    for bin in "${best}"/backup/bin/*; do
+      { [ -e "$bin" ] || [ -L "$bin" ]; } || continue
+      name="$(basename -- "$bin")"
+      t3_recovery_touch_bin "$best" "$prefix" "$name"
+      if ! mv -- "$bin" "${prefix}/bin/${name}" 2>/dev/null; then
+        bin_failed=1
+        echo "[entrypoint] !! could not restore t3 bin ${name}"
+        break
+      fi
+    done
+
+    # Narrow crash window: package was backed up before bin links were moved.
+    # If live bin/t3 is still missing/broken (even after the restored package
+    # made a dangling live symlink valid), reconstruct bins from package.json.
+    if [ "$bin_failed" = 0 ] && [ ! -x "${prefix}/bin/t3" ]; then
+      while IFS=$'\t' read -r name target; do
+        [ -n "$name" ] || continue
+        [ -n "$target" ] || continue
+        target="${target#./}"
+        case "$target" in
+          /*|../*|*/../*|*/..) continue ;;
+        esac
+        t3_recovery_touch_bin "$best" "$prefix" "$name"
+        if ! ln -s -- "../lib/node_modules/${pkg}/${target}" "${prefix}/bin/${name}" 2>/dev/null; then
+          bin_failed=1
+          echo "[entrypoint] !! could not reconstruct t3 bin ${name}"
+          break
+        fi
+      done < <(t3_package_bin_entries "$live_pkg")
+    fi
+
+    if [ "$bin_failed" = 0 ] && t3_live_healthy "$prefix" "$pkg"; then
+      live_ok=1
+      ver="$(t3_read_version "$live_pkg" 2>/dev/null || true)"
+      echo "[entrypoint] recovered t3 from interrupted upgrade${ver:+: $ver} (workdir $(basename -- "$best"))"
+    else
+      # Roll back: bins first, then package, so the backup stays complete/recoverable.
+      t3_recovery_rollback_bins "$best" "$prefix"
+      mkdir -p -- "$(dirname -- "$best_backup_pkg")" 2>/dev/null || true
+      if [ -e "$live_pkg" ] || [ -L "$live_pkg" ]; then
+        mv -- "$live_pkg" "$best_backup_pkg" 2>/dev/null || rm -rf -- "$live_pkg" 2>/dev/null || true
+      fi
+      if [ -e "$pre_pkg" ] || [ -L "$pre_pkg" ]; then
+        mkdir -p -- "$(dirname -- "$live_pkg")" 2>/dev/null || true
+        mv -- "$pre_pkg" "$live_pkg" 2>/dev/null || true
+      fi
+      echo "[entrypoint] !! failed to restore t3 backup from $(basename -- "$best"); rolled package back; leaving workdir for inspection"
+      return 0
+    fi
+  fi
+
+  if [ "$live_ok" = 1 ]; then
+    for work in "${prefix}"/.t3-work.*; do
+      [ -d "$work" ] && [ ! -L "$work" ] || continue
+      rm -rf -- "$work" 2>/dev/null || true
+    done
+  fi
+  return 0
+}
+
+t3_npm_install() {  # spec prefix log -> 0 on success
+  local spec="$1" prefix="$2" log="$3"
+  mkdir -p -- "$prefix" 2>/dev/null || return 1
+  timeout --signal=TERM --kill-after=30 "${T3_INSTALL_TIMEOUT:-300}" \
+    npm install -g --prefix "$prefix" --ignore-scripts --no-fund --no-audit \
+      "$spec" >"$log" 2>&1
+}
+
+_ensure_t3_install() {
+  local requested="${T3_VERSION:-latest}"
+  local live_pkg="${T3_PREFIX}/lib/node_modules/${T3_PACKAGE}"
+  local spec="${T3_PACKAGE}@${requested}"
+  local log=/tmp/t3-install.log
+  local had_install=0 live_ver="" new_ver="" staged_ver=""
+  local stage stage_pkg backup backup_pkg p base
+  local -a bin_names=()
+
+  if [ -x "${T3_PREFIX}/bin/t3" ]; then
+    had_install=1
+    live_ver="$(t3_pkg_version 2>/dev/null || true)"
+    if t3_version_matches "$live_ver" "$requested"; then
+      echo "[entrypoint] t3 present in ${T3_PREFIX}${live_ver:+: ${live_ver}}"
+      return 0
+    fi
+    echo "[entrypoint] t3 needs reinstall (${live_ver:-unknown} does not match ${requested}); staging ${spec}..."
+  else
+    echo "[entrypoint] installing ${spec} via npm into ${T3_PREFIX} (first boot only)..."
+  fi
+
+  mkdir -p -- "${T3_PREFIX}" 2>/dev/null || {
+    echo "[entrypoint] !! could not create ${T3_PREFIX}; falling back to npx ${spec}"
+    return 0
+  }
+  T3_WORK_DIR="$(mktemp -d "${T3_PREFIX}/.t3-work.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$T3_WORK_DIR" ] || [ ! -d "$T3_WORK_DIR" ]; then
+    T3_WORK_DIR=""
+    echo "[entrypoint] !! could not create staging dir under ${T3_PREFIX}; keeping existing t3"
+    return 0
+  fi
+  stage="${T3_WORK_DIR}/stage"
+  backup="${T3_WORK_DIR}/backup"
+  stage_pkg="${stage}/lib/node_modules/${T3_PACKAGE}"
+  backup_pkg="${backup}/lib/node_modules/${T3_PACKAGE}"
+  mkdir -p -- "$stage" "${backup}/bin" "$(dirname -- "$backup_pkg")" 2>/dev/null || {
+    echo "[entrypoint] !! could not prepare staging dir; keeping existing t3"
+    return 0
+  }
+
+  # Stage the package outside the live tree; never touch live until validated.
+  # The t3 npm package has no lifecycle scripts (it downloads its runtime on
+  # first launch), so the default ignore-scripts policy is respected as-is.
+  if ! t3_npm_install "$spec" "$stage" "$log"; then
+    if [ "$had_install" = "1" ]; then
+      echo "[entrypoint] !! staging ${spec} failed - keeping existing t3${live_ver:+ ${live_ver}}"
+    else
+      echo "[entrypoint] !! t3 install failed - falling back to npx ${spec}"
+    fi
+    tail -3 "$log" 2>/dev/null | sed 's/^/[entrypoint]   /'
+    return 0
+  fi
+  if [ ! -x "${stage}/bin/t3" ]; then
+    echo "[entrypoint] !! staged t3 has no executable bin/t3 - keeping existing t3"
+    return 0
+  fi
+  staged_ver="$(t3_read_version "$stage_pkg" 2>/dev/null || true)"
+  if ! t3_version_matches "$staged_ver" "$requested"; then
+    echo "[entrypoint] !! staged t3 version '${staged_ver:-unknown}' does not match requested '${requested}' - keeping existing t3"
+    return 0
+  fi
+
+  # All bin entries produced by the staged package, always including t3.
+  for p in "${stage}"/bin/*; do
+    if [ ! -e "$p" ] && [ ! -L "$p" ]; then continue; fi
+    base="$(basename -- "$p")"
+    case " ${bin_names[*]} " in *" ${base} "*) ;; *) bin_names+=("$base") ;; esac
+  done
+  case " ${bin_names[*]} " in *" t3 "*) ;; *) bin_names+=(t3) ;; esac
+
+  # Recovery state: backup live package and bin links outside node_modules,
+  # swap staged package + bin links in, validate live, rollback on any error.
+  _T3_RECOVER_PREFIX="${T3_PREFIX}"
+  _T3_RECOVER_LIVE_PKG="$live_pkg"
+  _T3_RECOVER_BACKUP="$backup"
+  _T3_RECOVER_BACKUP_PKG="$backup_pkg"
+  _T3_BIN_NAMES=("${bin_names[@]}")
+  _T3_PKG_MOVED=0
+  _T3_PKG_SWAP_STARTED=0
+  _T3_BIN_SWAP_STARTED=0
+  _T3_RECOVER_ACTIVE=1
+
+  if [ -e "$live_pkg" ] || [ -L "$live_pkg" ]; then
+    mkdir -p -- "$(dirname -- "$live_pkg")" "$(dirname -- "$backup_pkg")" 2>/dev/null || true
+    if ! mv -- "$live_pkg" "$backup_pkg" 2>/dev/null; then
+      echo "[entrypoint] !! could not back up existing t3 package - keeping existing t3"
+      return 0
+    fi
+    _T3_PKG_MOVED=1
+  fi
+  for base in "${bin_names[@]}"; do
+    p="${T3_PREFIX}/bin/${base}"
+    if [ -e "$p" ] || [ -L "$p" ]; then
+      if ! mv -- "$p" "${backup}/bin/${base}" 2>/dev/null; then
+        echo "[entrypoint] !! could not back up existing t3 bin ${base} - keeping existing t3"
+        return 0
+      fi
+    fi
+  done
+
+  _T3_PKG_SWAP_STARTED=1
+  mkdir -p -- "$(dirname -- "$live_pkg")" "${T3_PREFIX}/bin" 2>/dev/null || true
+  if ! mv -- "$stage_pkg" "$live_pkg" 2>/dev/null; then
+    echo "[entrypoint] !! could not install staged t3 package - keeping existing t3"
+    return 0
+  fi
+  _T3_BIN_SWAP_STARTED=1
+  for base in "${bin_names[@]}"; do
+    if [ ! -e "${stage}/bin/${base}" ] && [ ! -L "${stage}/bin/${base}" ]; then
+      echo "[entrypoint] !! staged t3 bin ${base} missing - keeping existing t3"
+      return 0
+    fi
+    if ! mv -- "${stage}/bin/${base}" "${T3_PREFIX}/bin/${base}" 2>/dev/null; then
+      echo "[entrypoint] !! could not install staged t3 bin ${base} - keeping existing t3"
+      return 0
+    fi
+  done
+
+  if [ ! -x "${T3_PREFIX}/bin/t3" ]; then
+    echo "[entrypoint] !! live t3 bin is not executable after swap - keeping existing t3"
+    return 0
+  fi
+  new_ver="$(t3_read_version "$live_pkg" 2>/dev/null || true)"
+  if ! t3_version_matches "$new_ver" "$requested"; then
+    echo "[entrypoint] !! live t3 version '${new_ver:-unknown}' does not match requested '${requested}' - keeping existing t3"
+    return 0
+  fi
+
+  _T3_RECOVER_ACTIVE=0
+  _T3_PKG_MOVED=0
+  _T3_PKG_SWAP_STARTED=0
+  _T3_BIN_SWAP_STARTED=0
+  hash -r 2>/dev/null || true
+  if [ "$had_install" = "1" ]; then
+    echo "[entrypoint] t3 updated in ${T3_PREFIX}${new_ver:+: ${new_ver}}"
+  else
+    echo "[entrypoint] t3 ready in ${T3_PREFIX}${new_ver:+: ${new_ver}}"
+  fi
+  return 0
+}
+
+ensure_t3() {
+  local saved_exit saved_int saved_term
+  saved_exit="$(trap -p EXIT || true)"
+  saved_int="$(trap -p INT || true)"
+  saved_term="$(trap -p TERM || true)"
+  trap cleanup_t3_state EXIT
+  trap 'cleanup_t3_state; exit 130' INT
+  trap 'cleanup_t3_state; exit 143' TERM
+  _ensure_t3_install || true
+  if [ -n "$saved_exit" ]; then eval "$saved_exit"; else trap - EXIT; fi
+  if [ -n "$saved_int" ]; then eval "$saved_int"; else trap - INT; fi
+  if [ -n "$saved_term" ]; then eval "$saved_term"; else trap - TERM; fi
+  cleanup_t3_state
+  return 0
+}
+
+# Single resolved command used for T3 serve, pairing and fallback.
+resolve_t3_cmd() {
+  if [ -n "${T3_CHANNEL}" ]; then
+    T3_CMD=(npx -y "${T3_PACKAGE}@${T3_CHANNEL}")
+  elif [ -x "${T3_PREFIX}/bin/t3" ]; then
+    T3_CMD=("${T3_PREFIX}/bin/t3")
+  else
+    T3_CMD=(npx -y "${T3_PACKAGE}@${T3_VERSION:-latest}")
+  fi
 }
 
 # --- OpenCode: register the desktop MCP server -------------------------------
@@ -622,7 +1190,8 @@ ensure_desktop_mcp_config() {
       return 0
       ;;
   esac
-  if timeout 30 opencode mcp add "$OPENCODE_MCP_NAME" --global -- "$OPENCODE_DESKTOP_MCP" >"$log" 2>&1; then
+  if timeout --signal=TERM --kill-after=30 30 \
+      opencode mcp add "$OPENCODE_MCP_NAME" --global -- "$OPENCODE_DESKTOP_MCP" >"$log" 2>&1; then
     echo "[entrypoint] wired desktop MCP into OpenCode config: $(tail -n 1 "$log")"
   else
     echo "[entrypoint] !! failed to register desktop MCP in OpenCode (see $log)"
@@ -631,8 +1200,21 @@ ensure_desktop_mcp_config() {
   return 0
 }
 
+# Sync install must finish (bounded) before agents/OpenCode/T3 start, so the
+# first tooling render reflects the actual mise-provisioned tool set.
+prep_mise_install
 ensure_opencode
+recover_t3_workdirs
+if [ -z "${T3_CHANNEL}" ]; then
+  ensure_t3
+fi
+resolve_t3_cmd
 ensure_desktop_mcp_config
+
+# Render the agent rules tooling block once synchronously, before T3 starts.
+if command -v tooling >/dev/null 2>&1; then
+  tooling update || true
+fi
 
 # --- misplaced-clone guard ----------------------------------------------------
 # Projects live at $PROJECTS_DIR, which is mounted. Code cloned anywhere
@@ -735,6 +1317,7 @@ if [ "$ENABLE_OPENCODE_SERVER" = "1" ] && command -v opencode >/dev/null 2>&1; t
 fi
 
 cleanup() {
+  cleanup_t3_state || true
   if [ -n "${OPENCODE_PID}" ] && kill -0 "${OPENCODE_PID}" 2>/dev/null; then
     kill "${OPENCODE_PID}" 2>/dev/null || true
   fi
@@ -747,37 +1330,39 @@ trap cleanup EXIT INT TERM
 banner
 
 # --- T3 Code control surface (foreground / PID 1) ----------------------------
-# Runtime channel override: set T3_CHANNEL (e.g. "latest" for the stable
-# release, "nightly", or a pinned version like "0.1.0") to use that build even
-# when a different one is baked into the image. Unset -> use the baked `t3`.
-T3_CHANNEL="${T3_CHANNEL:-}"
-if [ -n "${T3_CHANNEL}" ]; then
-  set -- npx -y "t3@${T3_CHANNEL}" serve --host "${T3_HOST}" --port "${T3_PORT}" --no-browser --base-dir "${T3CODE_HOME}"
-elif command -v t3 >/dev/null 2>&1; then
-  set -- t3 serve --host "${T3_HOST}" --port "${T3_PORT}" --no-browser --base-dir "${T3CODE_HOME}"
-else
-  set -- npx -y "t3@${T3_VERSION:-latest}" serve --host "${T3_HOST}" --port "${T3_PORT}" --no-browser --base-dir "${T3CODE_HOME}"
-fi
-echo "[entrypoint] exec: $*"
+# One resolved T3 command (set by resolve_t3_cmd) is used for serve, pairing and
+# fallbacks: T3_CHANNEL -> npx t3@<channel> (persistent install skipped above);
+# otherwise persistent ~/.local/bin/t3 if present, else npx t3@T3_VERSION.
+echo "[entrypoint] exec: ${T3_CMD[*]} serve --host ${T3_HOST} --port ${T3_PORT} --no-browser --base-dir ${T3CODE_HOME}"
 
-# Runs in the background: the container must come up whether or not the network
-# is reachable for mise, or T3 is ready to mint a token yet.
+# Runs in the background: the container comes up while T3 is ready to mint a
+# token; the mise install already completed synchronously above.
 print_pairing &
-# Agent toolchain context: render immediately (the seeded rules carry an empty
-# block), render again once mise has settled, then keep it current - agents
-# install things, and a stale list is worse than no list.
+# Agent toolchain context: already rendered synchronously before startup. If
+# the sync install failed/timed out, retry in the background and refresh the
+# rules block when done; if auto-upgrade is enabled, upgrade then refresh too.
+# The watcher keeps the rules block current as agents install things.
 (
+  if [ "${MISE_AUTO_INSTALL}" = "1" ]; then
+    if [ "${MISE_SYNC_OK:-1}" != "1" ]; then
+      prep_mise_retry || true
+      if command -v tooling >/dev/null 2>&1; then
+        tooling update || true
+      fi
+    fi
+    if [ "${MISE_AUTO_UPGRADE}" = "1" ]; then
+      prep_mise_upgrade || true
+      if command -v tooling >/dev/null 2>&1; then
+        tooling update || true
+      fi
+    fi
+  fi
   if command -v tooling >/dev/null 2>&1; then
-    tooling update
-    prep_mise || true
-    tooling update
     while :; do
       tooling watch || true
       sleep 5
     done
-  else
-    prep_mise || true
   fi
 ) &
 
-exec "$@"
+exec "${T3_CMD[@]}" serve --host "${T3_HOST}" --port "${T3_PORT}" --no-browser --base-dir "${T3CODE_HOME}"

@@ -1,26 +1,80 @@
 # System-wide mise defaults, baked into the image at /etc/mise/config.toml.
 #
-# This is the "what should exist on first boot" set. The entrypoint runs
-# `mise install` against it. A project's own mise.toml takes precedence.
+# This is the "what should exist on boot" set. The entrypoint runs
+# `mise install` synchronously against it into the /mise bind mount before
+# agents/services start, bounded by MISE_SYNC_TIMEOUT (default 120s, non-fatal).
+# If that bootstrap fails or times out, startup continues with a provisioning
+# marker (pending -> failed if the background retry also fails; startup clears
+# stale markers) and a full background retry runs with MISE_INSTALL_TIMEOUT
+# (default 1800s). Installing or updating these tools never requires rebuilding
+# or redeploying the container. A project's own mise.toml takes precedence.
 #
-# Nothing here is pinned: mise resolves these each time, so tool updates never
-# require a container rebuild. Update with `mise up` inside the container.
+# Nothing here is pinned: mise resolves `latest` each time. `mise install`
+# restores anything missing. Automatic `mise up` at boot is OPT-IN
+# (MISE_AUTO_UPGRADE=1; default 0) because it replaces every unpinned tool as
+# root on each boot; when enabled it runs in the background after startup,
+# including first boot (after any retry). The default update path is manual
+# `mise up` inside the container (no rebuild): plain `mise up` updates all
+# configured tools. Tool IDs are backend-qualified, so a single-tool update
+# needs the full key:
+#   mise up aqua:astral-sh/uv
+#   mise up npm:pnpm
+#   mise up go:golang.org/x/tools/gopls
+# (`mise up uv` / `mise up pnpm` are no-ops; run plain `mise up` for all.)
+#
+# Keep a standalone rust-analyzer BEFORE `rust`: the rust toolchain also exposes
+# a rustup rust-analyzer proxy, which is not installed by default and would
+# print a fallback warning on every invocation.
 #
 # Deliberately NOT listed:
-#   node    - the container's control plane (T3 Code) runs on the system node,
-#             so mise must never shadow it. A project may still pin its own.
-#   python  - the image ships Python 3.14; projects use venvs.
-#   java / gradle / maven / dotnet - add per project with `mise use java@21` etc.
+#   node / npm - the container control plane (T3 Code) runs on the baked Node 24,
+#                and Playwright must stay in lockstep with node_modules and
+#                /ms-playwright, so node/npm and Playwright stay baked.
+#   python     - the image ships Python 3.14; projects use venvs.
+#   opencode   - npm-global in ~/.local so T3 Code can update it itself.
+#   t3         - npm-global in ~/.local so updates survive rebuilds (entrypoint).
+#   clangd     - apt package tied to the image's clang version.
+#   ffmpeg / ffmpeg-vmaf / buildah / X / screens / apt stack - image-owned.
+#   java / gradle / maven / dotnet - add per project with `mise use java@21`.
 [tools]
+"aqua:rust-lang/rust-analyzer" = "latest"
 rust = "stable"
 go = "latest"
 
-# Deliberately NOT opencode.
+# Go LSP / formatter / debugger, compiled by mise's go backend.
+"go:golang.org/x/tools/gopls" = "latest"
+"go:golang.org/x/tools/cmd/goimports" = "latest"
+"go:github.com/go-delve/delve/cmd/dlv" = "latest"
+
+# Prebuilt single-binary tools.
+"aqua:astral-sh/uv" = "latest"
+"aqua:typst/typst" = "latest"
+"aqua:LuaLS/lua-language-server" = "latest"
+bun = "latest"
+deno = "latest"
+
+# Node-based CLIs and language servers. These run on the baked system node.
+"npm:typescript" = "latest"
+"npm:tsx" = "latest"
+"npm:eslint" = "latest"
+"npm:prettier" = "latest"
+"npm:pnpm" = "latest"
+"npm:yarn" = "latest"
+"npm:typescript-language-server" = "latest"
+"npm:pyright" = "latest"
+"npm:bash-language-server" = "latest"
+"npm:yaml-language-server" = "latest"
+"npm:vscode-langservers-extracted" = "latest"
+"npm:dockerfile-language-server-nodejs" = "latest"
+"npm:@tailwindcss/language-server" = "latest"
+
+# Deliberately NOT opencode or t3.
 #
 # T3 Code owns provider CLIs, and only offers a working "Update now" for install
 # kinds it can drive itself (npm-global, brew, native). Anything under /mise is
-# classified as manual: T3 shows "Update available" with no button, and
-# `mise install` on boot never bumps a "latest" pin - so that nag is permanent.
+# classified as manual: T3 shows "Update available" with no button and cannot
+# update it itself (mise up refreshes the tool, but T3 still will not drive it).
 #
-# OpenCode is therefore npm-installed into ~/.local (a bind mount, first on
-# PATH) and updated from Settings > Providers. See entrypoint.sh.
+# OpenCode and T3 Code are therefore npm-installed into ~/.local (a bind mount,
+# first on PATH). OpenCode updates from Settings > Providers; T3 updates with an
+# npm install into ~/.local. See entrypoint.sh.

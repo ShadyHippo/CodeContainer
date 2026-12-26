@@ -16,6 +16,21 @@
 set -euo pipefail
 
 export T3CODE_HOME="${T3CODE_HOME:-/root/.t3code}"
+T3_PREFIX="${T3_PREFIX:-/root/.local}"
+T3_PACKAGE="${T3_PACKAGE:-t3}"
+T3_CHANNEL="${T3_CHANNEL:-}"
+
+# Match the entrypoint's T3 command resolution: channel override via npx, else
+# the persistent ~/.local/bin/t3 (T3_PREFIX), else on-PATH t3, else npx.
+if [ -n "${T3_CHANNEL}" ]; then
+  T3_CMD=(npx -y "${T3_PACKAGE}@${T3_CHANNEL}")
+elif [ -x "${T3_PREFIX}/bin/t3" ]; then
+  T3_CMD=("${T3_PREFIX}/bin/t3")
+elif command -v t3 >/dev/null 2>&1; then
+  T3_CMD=(t3)
+else
+  T3_CMD=(npx -y "${T3_PACKAGE}@${T3_VERSION:-latest}")
+fi
 
 TTL="${1:-1h}"
 LABEL="${2:-device}"
@@ -34,7 +49,7 @@ fi
 
 BASE_URL="http://${ADDR}:${PORT}"
 
-if ! out="$(t3 auth pairing create --base-url "${BASE_URL}" --ttl "${TTL}" --label "${LABEL}" 2>&1)"; then
+if ! out="$("${T3_CMD[@]}" auth pairing create --base-url "${BASE_URL}" --ttl "${TTL}" --label "${LABEL}" 2>&1)"; then
   printf '%s\n' "${out}" >&2
   exit 1
 fi
