@@ -205,9 +205,12 @@ RUN set -eux; \
 # =============================================================================
 # Vulkan (above, from Ubuntu) is what GPU inference uses by default. This layer
 # adds Intel's own compute stack, which is what SYCL engines need.
-# Provenance matters here: the Level Zero loader/driver, the OpenCL ICD and the
-# ocloc AOT compiler come from Ubuntu universe (26.05, Battlemage-capable) --
-# the Intel repo below carries only the intel-oneapi-* compiler/MKL stack.
+# Provenance matters here: the distro GPU stack is 26.05.37020.3 / loader
+# 1.28.2, which is older than what xe-serve v0.19.0 expects (Compute Runtime
+# >= 26.44, Level Zero loader >= 1.37.0). The Intel apt repo below carries only
+# the intel-oneapi-* compiler/MKL stack, so install Intel's SHA-256-pinned
+# release debs instead: Compute Runtime 26.44.40734.8, loader 1.37.0,
+# IGC 2.43.9 and gmmlib 22.10.2.
 #   * libze1 / libze-intel-gpu1 - the Level Zero loader and Intel GPU driver
 #   * intel-opencl-icd          - OpenCL, for tools that predate Level Zero
 #   * intel-ocloc               - AOT compiler; required to build SYCL kernels
@@ -223,14 +226,60 @@ RUN set -eux; \
     echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
         > /etc/apt/sources.list.d/oneAPI.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends \
-        libze1 libze-intel-gpu1 intel-opencl-icd intel-ocloc \
+    apt-get -o Acquire::http::Dl-Limit=90000 -o Acquire::https::Dl-Limit=90000 \
+        -o Acquire::Retries=3 install -y --no-install-recommends \
+        ocl-icd-libopencl1 \
         intel-oneapi-runtime-dpcpp-cpp intel-oneapi-runtime-dnnl intel-oneapi-runtime-mkl \
         intel-oneapi-compiler-dpcpp-cpp intel-oneapi-mkl-devel; \
-    # --- smoke: the loader must resolve and the compiler must exist ------------
+    # --- Intel GPU userspace, pinned to xe-serve's supported versions -----------
+    mkdir -p /tmp/intel-gpu; cd /tmp/intel-gpu; \
+    curl -fsSL --retry 5 --retry-delay 3 --limit-rate 90m -o libze1_1.37.0+u24.04_amd64.deb \
+        "https://github.com/oneapi-src/level-zero/releases/download/v1.37.0/libze1_1.37.0%2Bu24.04_amd64.deb"; \
+    curl -fsSL --retry 5 --retry-delay 3 --limit-rate 90m -o libigdgmm12_22.10.2_amd64.deb \
+        "https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/libigdgmm12_22.10.2_amd64.deb"; \
+    curl -fsSL --retry 5 --retry-delay 3 --limit-rate 90m -o libze-intel-gpu1_26.44.40734.8-0_amd64.deb \
+        "https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/libze-intel-gpu1_26.44.40734.8-0_amd64.deb"; \
+    curl -fsSL --retry 5 --retry-delay 3 --limit-rate 90m -o intel-opencl-icd_26.44.40734.8-0_amd64.deb \
+        "https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/intel-opencl-icd_26.44.40734.8-0_amd64.deb"; \
+    curl -fsSL --retry 5 --retry-delay 3 --limit-rate 90m -o intel-ocloc_26.44.40734.8-0_amd64.deb \
+        "https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/intel-ocloc_26.44.40734.8-0_amd64.deb"; \
+    curl -fsSL --retry 5 --retry-delay 3 --limit-rate 90m -o intel-igc-core-2_2.43.9+23453_amd64.deb \
+        "https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-core-2_2.43.9%2B23453_amd64.deb"; \
+    curl -fsSL --retry 5 --retry-delay 3 --limit-rate 90m -o intel-igc-opencl-2_2.43.9+23453_amd64.deb \
+        "https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-opencl-2_2.43.9%2B23453_amd64.deb"; \
+    echo "e32b60a15a1947dd1aa1bc30fbe2c8892ebe8ef7143effbd27d7b2f6cfe46420  libze1_1.37.0+u24.04_amd64.deb" | sha256sum -c -; \
+    echo "053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d  libigdgmm12_22.10.2_amd64.deb" | sha256sum -c -; \
+    echo "9e0a335ffeee6d38974b275d074ef2a95c48ddddbd507af810418857278e8142  libze-intel-gpu1_26.44.40734.8-0_amd64.deb" | sha256sum -c -; \
+    echo "9d54a23957cb695a9602d389e70d124b3734331a732e7e20074bb6894e221d22  intel-opencl-icd_26.44.40734.8-0_amd64.deb" | sha256sum -c -; \
+    echo "fc73b67627c85682c2f9c47266f30fe20922801a65e62f863923af07fd67617e  intel-ocloc_26.44.40734.8-0_amd64.deb" | sha256sum -c -; \
+    echo "552916f771d8ec69a04e88f7c5a760f29c9cb2302dbf721ebde2144eae94817f  intel-igc-core-2_2.43.9+23453_amd64.deb" | sha256sum -c -; \
+    echo "aec09bf2e1f30f6bfb79597a42b3f7d9935c5835c5cfbf863f28ceff48fc88d6  intel-igc-opencl-2_2.43.9+23453_amd64.deb" | sha256sum -c -; \
+    dpkg -i \
+        libigdgmm12_22.10.2_amd64.deb \
+        libze1_1.37.0+u24.04_amd64.deb \
+        intel-igc-core-2_2.43.9+23453_amd64.deb \
+        intel-igc-opencl-2_2.43.9+23453_amd64.deb \
+        libze-intel-gpu1_26.44.40734.8-0_amd64.deb \
+        intel-opencl-icd_26.44.40734.8-0_amd64.deb \
+        intel-ocloc_26.44.40734.8-0_amd64.deb; \
+    apt-mark hold libze1 libze-intel-gpu1 intel-opencl-icd intel-ocloc \
+        libigdgmm12 intel-igc-core-2 intel-igc-opencl-2; \
+    rm -rf /tmp/intel-gpu; \
+    # --- smoke: pinned GPU stack, loader resolves and compiler exists ----------
+    [ "$(dpkg-query -W -f='${Version}' libze1)" = "1.37.0" ]; \
+    [ "$(dpkg-query -W -f='${Version}' libze-intel-gpu1)" = "26.44.40734.8-0" ]; \
+    [ "$(dpkg-query -W -f='${Version}' intel-opencl-icd)" = "26.44.40734.8-0" ]; \
+    [ "$(dpkg-query -W -f='${Version}' intel-ocloc)" = "26.44.40734.8-0" ]; \
+    [ "$(dpkg-query -W -f='${Version}' libigdgmm12)" = "22.10.2" ]; \
+    [ "$(dpkg-query -W -f='${Version}' intel-igc-core-2)" = "2.43.9" ]; \
+    [ "$(dpkg-query -W -f='${Version}' intel-igc-opencl-2)" = "2.43.9" ]; \
     ldconfig -p | grep -q libze_loader; \
+    ldconfig -p | grep -q libze_intel_gpu; \
+    test -f /etc/OpenCL/vendors/intel.icd; \
     ls /opt/intel/oneapi/compiler/*/bin/icpx >/dev/null; \
+    /opt/intel/oneapi/compiler/*/bin/icpx --version >/dev/null; \
     command -v ocloc; \
+    ocloc --version | grep -q '26.44.40734.8'; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /var/cache/apt/*
 
