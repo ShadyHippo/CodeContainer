@@ -41,8 +41,8 @@ for n in 0 1 2 3; do
 done
 
 # what the privileged sidecar sees
-curl -s http://optical-control:9000/health
-curl -s http://optical-control:9000/drives
+curl -s http://agent-hardware-control-bridge:9000/health
+curl -s http://agent-hardware-control-bridge:9000/drives
 ```
 
 Drives move and get unplugged; enumerate them fresh with the commands above and
@@ -84,10 +84,10 @@ Durable tools:
 
 Three services matter. They are on the Docker network, not localhost.
 
-### 1.1 optical-control — tray, speed, USB reset, read-only SCSI
+### 1.1 agent-hardware-control-bridge — tray, speed, USB reset, read-only SCSI
 
-Base URL: `http://optical-control:9000`
-Source: `/root/Projects/optical-control` (repo `ShadyHippo/optical-control`).
+Base URL: `http://agent-hardware-control-bridge:9000`
+Source: `/root/Projects/agent-hardware-control-bridge` (repo `ShadyHippo/agent-hardware-control-bridge`).
 
 Auth: if `OPTICAL_TOKEN` is set, send `X-Optical-Token: <token>`; `/health`
 reports `"auth": true|false`. With auth off, no header.
@@ -134,7 +134,7 @@ SCSI endpoint:
 - Useful for `INQUIRY` (`0x12`) and `READ DISC STRUCTURE` (`0xAD`), e.g.:
 
 ```sh
-curl -s -XPOST http://optical-control:9000/drive/sr1/scsi \
+curl -s -XPOST http://agent-hardware-control-bridge:9000/drive/sr1/scsi \
   -d '{"cdb":"12 00 00 00 60 00","len":96}'
 ```
 
@@ -149,7 +149,8 @@ Caveats:
 - A tray that returns `ASC 0x53 0x02 MEDIUM REMOVAL PREVENTED` needs
   `PREVENT ALLOW MEDIUM REMOVAL` first; the sidecar's `open`/`cycle` does this.
 - If the sidecar is wedged, `GET http://docker-deploy:9000/scripts` and
-  `POST /run/optical-control` (if allowed). See §1.3.
+  `POST /run/agent-hardware-control-bridge` (if allowed; the host script may
+  still be named `optical-control` until renamed — trust `/scripts`). See §1.3.
 
 ### 1.2 ARM — job status and logs
 
@@ -189,7 +190,7 @@ Base URL: `http://docker-deploy:9000`.
 - `codecontainer` recreates **this** container and kills the session. Do not
   call it unless the user asked and the work is finished.
 
-Use it to restart `optical-control` if the sidecar is wedged, never to read a
+Use it to restart `agent-hardware-control-bridge` if the sidecar is wedged, never to read a
 disc.
 
 ## 2. Triage the disc
@@ -236,11 +237,11 @@ ddrescue -d -b 2048 --no-trim --no-scrape -r0 /dev/sr1 "$ISO" "$MAP"
 ### Speed ladder
 
 Start fast, then step down. A healthy disc finishes in the opening sweep;
-later passes only touch the failed areas. Set speed with `optical-control`:
+later passes only touch the failed areas. Set speed with `agent-hardware-control-bridge`:
 
 ```sh
-curl -s -XPOST http://optical-control:9000/drive/sr1/speed -d '{"kbps":5540}'   # DVD 4x
-curl -s -XPOST http://optical-control:9000/drive/sr1/speed -d '{"preset":"bd4x"}' # BD 4x
+curl -s -XPOST http://agent-hardware-control-bridge:9000/drive/sr1/speed -d '{"kbps":5540}'   # DVD 4x
+curl -s -XPOST http://agent-hardware-control-bridge:9000/drive/sr1/speed -d '{"preset":"bd4x"}' # BD 4x
 ```
 
 Run passes at:
