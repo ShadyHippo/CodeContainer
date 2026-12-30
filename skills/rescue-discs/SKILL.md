@@ -152,9 +152,10 @@ Caveats:
   ARM may be holding it. Do not stop an ARM job the user did not ask to stop.
 - A tray that returns `ASC 0x53 0x02 MEDIUM REMOVAL PREVENTED` needs
   `PREVENT ALLOW MEDIUM REMOVAL` first; the sidecar's `open`/`cycle` does this.
-- If the sidecar is wedged, `GET http://docker-deploy:9000/scripts` and
-  `POST /run/agent-hardware-control-bridge` (if allowed; the host script may
-  still be named `optical-control` until renamed — trust `/scripts`). See §1.3.
+- If the sidecar is wedged, do **not** try to restart or redeploy it:
+  `agent-hardware-control-bridge` is a privileged container managed only by
+  the user, and must never be added to DockerDeploy. Report it to the user and
+  fall back to `/dev/srN` safely if appropriate. See §1.3.
 
 ### 1.2 ARM — job status and logs
 
@@ -190,17 +191,19 @@ Base URL: `http://docker-deploy:9000`.
 
 - `GET /scripts` — allowlisted script names; `rejected` names exist but failed
   permission checks. At the 2026-12-30 audit it listed `acnh, codecontainer,
-  easyedit, fix-scripts, musicscan, ping` — **no bridge script**; trust
-  `/scripts` and report the missing host-side script rather than assuming it
-  exists. `GET /capabilities` carries the same live list and limits.
+  easyedit, fix-scripts, musicscan, ping` — no bridge script, and that absence
+  is intentional. Never ask for or add a bridge script. `GET /capabilities`
+  carries the same live list and limits.
 - `POST /run/<name>` — run one script. **The name is the only input.** No
   arguments, paths or shell.
 - `404` lists the allowlist.
 - `codecontainer` recreates **this** container and kills the session. Do not
   call it unless the user asked and the work is finished.
 
-Use it to restart `agent-hardware-control-bridge` if the sidecar is wedged, never to read a
-disc.
+**`agent-hardware-control-bridge` is operator-managed:** it is privileged and
+managed only by the user; agents must never restart, recreate, stop or redeploy
+it, and DockerDeploy must never have a script for it. Use docker-deploy only for
+explicitly allowlisted stacks, never to read a disc.
 
 ## 2. Triage the disc
 

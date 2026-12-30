@@ -574,13 +574,13 @@ capabilities: [{name, summary, actions, endpoints, limits}]}` — and keeps
 | Service | Address | Capability | Repo / host location | DockerDeploy script | Auth |
 |---|---|---|---|---|---|
 | docker-deploy | `http://docker-deploy:9000` | Allowlisted host deploy scripts (`GET /scripts`, `POST /run/<name>`) | `DockerDeploy` (this host stack) | none for itself | none |
-| agent-hardware-control-bridge | `http://agent-hardware-control-bridge:9000` | Optical drives (tray/speed/read-only SCSI/USB reset), read-only B580 state, fixed B580 wedge reset | `/root/Projects/agent-hardware-control-bridge` | missing: `agent-hardware-control-bridge.sh` | none |
-| code-relay | `http://code-relay:8080` | Caddy proxy to `codecontainer:3773` (T3; `X-Forwarded-Proto: https`) | host container, no repo under `Projects` | missing: `code-relay.sh` | none |
-| hermes-model-relay | `http://hermes-model-relay:8090` | HAProxy relay for Hermes to the model endpoint | host container, no repo under `Projects` | missing: `hermes-model-relay.sh` | none |
-| hermes | not on this container's network; UI `https://hermes.datahippo.top` | Hermes agent gateway/webapp (`:9120` behind NPM) | setup in `/root/.t3code/scratch/2026-12-26-say-hi-3ad19b85/hermes-setup/` | missing: `hermes.sh` | own Nous sign-in |
-| Nginx Proxy Manager | host only | TLS for `t3code.datahippo.top` and `hermes.datahippo.top` | host container | missing | admin UI host-side |
-| agent-sandbox-port-forward | no HTTP listener; LAN `192.168.0.25` | All-port IPv4 DNAT to `codecontainer` | `/root/Projects/agent-sandbox-port-forward` | missing | none |
-| automatic-ripping-machine | `http://automatic-ripping-machine:8080` (not resolvable at 2026-12-30 audit) | Disc rip jobs/logs/UI | `/root/Projects/automatic-ripping-machine` | missing | JSON API unauthenticated; UI login configurable |
+| agent-hardware-control-bridge | `http://agent-hardware-control-bridge:9000` | Optical drives (tray/speed/read-only SCSI/USB reset), read-only B580 state, fixed B580 wedge reset | `/root/Projects/agent-hardware-control-bridge` | **never** — operator-managed privileged container; no script, user only | none |
+| code-relay | `http://code-relay:8080` | Caddy proxy to `codecontainer:3773` (T3; `X-Forwarded-Proto: https`) | host container, no repo under `Projects` | n/a — plumbing, not agent-callable | none |
+| hermes-model-relay | `http://hermes-model-relay:8090` | HAProxy relay for Hermes to the model endpoint | host container, no repo under `Projects` | n/a — plumbing, not agent-callable | none |
+| hermes | not on this container's network; UI `https://hermes.datahippo.top` | Hermes agent gateway/webapp (`:9120` behind NPM) | setup in `/root/.t3code/scratch/2026-12-26-say-hi-3ad19b85/hermes-setup/` | n/a — host-user infrastructure | own Nous sign-in |
+| Nginx Proxy Manager | host only | TLS for `t3code.datahippo.top` and `hermes.datahippo.top` | host container | n/a — host infrastructure | admin UI host-side |
+| agent-sandbox-port-forward | no HTTP listener; LAN `192.168.0.25` | All-port IPv4 DNAT to `codecontainer` | `/root/Projects/agent-sandbox-port-forward` | n/a — plumbing, not agent-callable | none |
+| automatic-ripping-machine | `http://automatic-ripping-machine:8080` (not resolvable at 2026-12-30 audit) | Disc rip jobs/logs/UI | `/root/Projects/automatic-ripping-machine` | capability provider; missing network attachment + `/capabilities` | JSON API unauthenticated; UI login configurable |
 
 ### Host-side pieces that are still missing
 
@@ -596,25 +596,27 @@ host compose files are not mounted):
    ```bash
    #!/bin/bash
    set -euo pipefail
-   cd /mnt/user/appdata/docker_projects/agent-hardware-control-bridge
+   cd /mnt/user/appdata/docker_projects/<stack>
    docker compose pull
    docker compose up -d
    ```
 
-   Repeat for `code-relay`, `hermes-model-relay`, `hermes`,
-   `agent-sandbox-port-forward`, and ARM (using the actual host stack path for
-   each). After editing run `curl -s -XPOST http://docker-deploy:9000/run/fix-scripts`
-   to restore root ownership/modes; no DockerDeploy restart is needed.
+   **Never create a script for `agent-hardware-control-bridge`:** it is a
+   privileged container managed only by the user; agents must never restart,
+   recreate, stop or redeploy it. Caddy, port-forward, Hermes and NPM are
+   plumbing/host infrastructure, not agent capability providers, so they don't
+   need scripts for agent use either. After editing run
+   `curl -s -XPOST http://docker-deploy:9000/run/fix-scripts` to restore root
+   ownership/modes; no DockerDeploy restart is needed.
 
-2. **A `/capabilities` endpoint in the host-only sidecars** (`code-relay`,
-   `hermes-model-relay`, `hermes`, NPM) requires editing their host compose
-   configs/images; their sources are not in `Projects`. `agent-sandbox-port-forward`
-   has no HTTP listener by design, so it has no endpoint.
+2. **No `/capabilities` needed for plumbing** (`code-relay`,
+   `agent-sandbox-port-forward`, NPM, Hermes/`hermes-model-relay`): they are not
+   agent-callable capability providers. Only ARM is a real out-of-sandbox
+   capability provider still missing an endpoint.
 
 3. **ARM network attachment** — attach the ARM container to the CodeContainer
    network (or add its network alias) so `automatic-ripping-machine:8080`
-   resolves from this container; give it a `/capabilities` route host-side if
-   desired.
+   resolves from this container; then add a `/capabilities` route.
 
 Current verifiable state (2026-12-30): the B580 at `0000:0a:00.0` was present
 but unbound from `xe` with no `/dev/dri` nodes; no local model server was

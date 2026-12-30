@@ -180,22 +180,27 @@ or header); never publish their ports or put them on an untrusted network.
     curl -s http://agent-hardware-control-bridge:9000/health
     curl -s http://code-relay:8080/ | head          # T3 through the relay
 
-Each updated sidecar exposes `GET /capabilities` using the same
-`capabilities/v1` schema: `{schema, service, version, auth, health,
-capabilities: [{name, summary, actions, endpoints, limits}]}`. `/health` stays
-backwards compatible and links to it. Inspect the manifest before acting; do
-not rely on a cached drive list, topology or script list.
+Only containers that give the agent actions outside the sandbox are capability
+providers and expose `GET /capabilities` using the same `capabilities/v1`
+schema: `{schema, service, version, auth, health, capabilities: [{name,
+summary, actions, endpoints, limits}]}`. `/health` stays a healthcheck and
+links to it. Inspect the manifest before acting; do not rely on a cached drive
+list, topology or script list. `code-relay`, `agent-sandbox-port-forward`,
+Nginx Proxy Manager and Hermes/`hermes-model-relay` are plumbing or host-user
+infrastructure, not agent capability providers: they need no `/capabilities`
+endpoint and the agent must not call them as capability APIs (listed below only
+for reachability context).
 
 | Service | Address (Docker DNS) | Capability | Source repo | DockerDeploy script / restart | Auth |
 |---|---|---|---|---|---|
 | docker-deploy | `http://docker-deploy:9000` | Runs allowlisted host deploy scripts by name (`GET /scripts`, `POST /run/<name>`); 3600s timeout, no args/paths/shell | `/root/Projects/DockerDeploy` | no script for itself; host `docker compose up -d` on Tower | none |
-| agent-hardware-control-bridge | `http://agent-hardware-control-bridge:9000` | Optical drive list/tray/speed/read-only SCSI/USB reset; read-only B580 status; fixed B580 GPU wedge reset | `/root/Projects/agent-hardware-control-bridge` | **no allowlisted script yet** (host-side `agent-hardware-control-bridge.sh` needed); host compose on Tower | none |
-| code-relay | `http://code-relay:8080` | Caddy reverse proxy to `codecontainer:3773` (T3; adds `X-Forwarded-Proto: https` for NPM) | none in `/root/Projects` (host container; runbook in `/root/.t3code/scratch/...`) | **no script yet**; host compose on Tower | none at relay (T3 auth) |
-| hermes-model-relay | `http://hermes-model-relay:8090` | HAProxy relay for Hermes to the model endpoint (`/v1`) | none in `/root/Projects` (host container) | **no script yet**; host compose on Tower | none |
-| hermes | not on this container's network; UI `https://hermes.datahippo.top` | Hermes agent gateway/webapp (`:9120` behind NPM) | setup only in `/root/.t3code/scratch/2026-12-26-say-hi-3ad19b85/hermes-setup/` | **no script yet**; host compose on Tower | own Nous sign-in |
-| Nginx Proxy Manager | host only, not on this network | TLS front for `t3code.datahippo.top` and `hermes.datahippo.top` | none in `/root/Projects` | **no script yet**; host-managed | admin UI host-side |
-| agent-sandbox-port-forward | no HTTP listener; ipvlan `192.168.0.25` all-port DNAT -> `codecontainer` | Exposes every container port on the LAN without putting the sandbox on the LAN; `docker exec` healthcheck only | `/root/Projects/agent-sandbox-port-forward` | **no script yet**; host compose on Tower | none |
-| automatic-ripping-machine (ARM) | documented `http://automatic-ripping-machine:8080`; did **not** resolve from this network at audit (2026-12-30) | Disc rip jobs/logs/UI (`arm-check`, `rescue-discs`) | `/root/Projects/automatic-ripping-machine` | **no script yet**; host stack must attach it to the CodeContainer network | JSON API used unauthenticated; UI login configurable |
+| agent-hardware-control-bridge | `http://agent-hardware-control-bridge:9000` | Optical drive list/tray/speed/read-only SCSI/USB reset; read-only B580 status; fixed B580 GPU wedge reset | `/root/Projects/agent-hardware-control-bridge` | **NEVER via DockerDeploy** — operator-managed privileged container; only the user restarts/redeploys it on Tower | none |
+| code-relay | `http://code-relay:8080` | Caddy reverse proxy to `codecontainer:3773` (T3; adds `X-Forwarded-Proto: https` for NPM) | none in `/root/Projects` (host container; runbook in `/root/.t3code/scratch/...`) | plumbing, not agent-callable; no capability endpoint; host-managed | none at relay (T3 auth) |
+| hermes-model-relay | `http://hermes-model-relay:8090` | HAProxy relay for Hermes to the model endpoint (`/v1`) | none in `/root/Projects` (host container) | plumbing, not agent-callable; no capability endpoint; host-managed | none |
+| hermes | not on this container's network; UI `https://hermes.datahippo.top` | Hermes agent gateway/webapp (`:9120` behind NPM) | setup only in `/root/.t3code/scratch/2026-12-26-say-hi-3ad19b85/hermes-setup/` | host-user infrastructure; no capability endpoint; host-managed | own Nous sign-in |
+| Nginx Proxy Manager | host only, not on this network | TLS front for `t3code.datahippo.top` and `hermes.datahippo.top` | none in `/root/Projects` | host infrastructure; no capability endpoint; host-managed | admin UI host-side |
+| agent-sandbox-port-forward | no HTTP listener; ipvlan `192.168.0.25` all-port DNAT -> `codecontainer` | Exposes every container port on the LAN without putting the sandbox on the LAN; `docker exec` healthcheck only | `/root/Projects/agent-sandbox-port-forward` | plumbing, not agent-callable; no capability endpoint; host-managed | none |
+| automatic-ripping-machine (ARM) | documented `http://automatic-ripping-machine:8080`; did **not** resolve from this network at audit (2026-12-30) | Disc rip jobs/logs/UI (`arm-check`, `rescue-discs`) | `/root/Projects/automatic-ripping-machine` | capability provider; needs network attachment + `/capabilities`; no allowlisted script yet | JSON API used unauthenticated; UI login configurable |
 
 To redeploy a stack with no allowlisted script, ask the user to run on Tower
 (the host path is normally `/mnt/user/appdata/docker_projects/<stack>`, which is
@@ -205,9 +210,12 @@ the compose project directory for that container):
     docker compose pull && docker compose up -d    # add --build for source builds
 
 A new script is one root-owned `0755` regular file in DockerDeploy's
-`/scripts/`, e.g. `scripts/agent-hardware-control-bridge.sh` running
-`cd /mnt/user/appdata/docker_projects/agent-hardware-control-bridge && docker compose pull && docker compose up -d`;
+`/scripts/`, e.g. `scripts/<stack>.sh` running
+`cd /mnt/user/appdata/docker_projects/<stack> && docker compose pull && docker compose up -d`;
 no restart is needed and `POST /run/fix-scripts` repairs modes after an edit.
+**Never create a DockerDeploy script for `agent-hardware-control-bridge`:** it
+is a privileged container the user manages; no script for it should exist and
+agents must never restart, recreate, stop or redeploy it.
 
 **Verifiable state (checked 2026-12-30; re-check before relying on it):**
 
@@ -249,9 +257,10 @@ and exposes one audited script per stack:
   or builds and recreates only what changed; no new image means a no-op.
 - Query `GET /scripts` (or `GET /capabilities`) for what is actually callable;
   a stack without a script cannot be redeployed from here. At audit the live
-  list was `acnh, codecontainer, easyedit, fix-scripts, musicscan, ping` — no
-  bridge/relay/ARM scripts. See "Capabilities and sidecars" for the missing
-  host-side pieces.
+  list was `acnh, codecontainer, easyedit, fix-scripts, musicscan, ping` —
+  `agent-hardware-control-bridge` is intentionally absent and must never be
+  added; the user manages that privileged container. See "Capabilities and
+  sidecars" for the host-side pieces.
 - `codecontainer` recreates **this** container and kills the calling session.
   Run it only when the user asked and the work is finished.
 - You cannot add or edit scripts. `404` means the name is not allowlisted (the
