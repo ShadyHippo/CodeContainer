@@ -41,16 +41,16 @@ for n in 0 1 2 3; do
 done
 
 # what the privileged sidecar sees
+curl -s http://agent-hardware-control-bridge:9000/capabilities
 curl -s http://agent-hardware-control-bridge:9000/health
 curl -s http://agent-hardware-control-bridge:9000/drives
 ```
 
 Drives move and get unplugged; enumerate them fresh with the commands above and
-pick the drive by label/path, never by a remembered index. Last seen on this box
-(2026-12-14): `/dev/sr0` MATSHITA DVD-RAM UJ890, `/dev/sr2` hp CDDVDW SN-208DB
-(both DVD; the snapshot showed no Blu-ray drive attached). If a BD-RE
-WH16NS60 appears, remember USB 3 reset storms under MakeMKV were seen on it;
-the drive numbers may be different when it returns.
+pick the drive by label/path, never by a remembered index. The drive list in
+`/capabilities` and `/health` is live (at the 2026-12-30 audit it was
+`/dev/sr0`, `/dev/sr2`, `/dev/sr3`). If a BD-RE WH16NS60 appears, remember USB
+3 reset storms under MakeMKV were seen on it; drive numbers can move on replug.
 
 Device access:
 
@@ -89,8 +89,11 @@ Three services matter. They are on the Docker network, not localhost.
 Base URL: `http://agent-hardware-control-bridge:9000`
 Source: `/root/Projects/agent-hardware-control-bridge` (repo `ShadyHippo/agent-hardware-control-bridge`).
 
-Auth: if `OPTICAL_TOKEN` is set, send `X-Optical-Token: <token>`; `/health`
-reports `"auth": true|false`. With auth off, no header.
+Auth: **none**. Every endpoint is tokenless on the trusted internal Docker
+network; do not send an `OPTICAL_TOKEN`/`X-Optical-Token` header (there is no
+auth field in `/health`). `GET /capabilities` is the live manifest (version,
+actions, endpoints, limits); `GET /health` returns `{ok, service, version,
+capabilities, drives, pinned}`.
 
 **Drive IDs.** Use a device name (`sr0`, `sr1`, `sr2`, `sr3`) — the route
 accepts it. A bare number is an index into the sidecar's discovery order, not
@@ -99,7 +102,8 @@ mean and confirm with `/drives`.
 
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
-| GET | `/health` | — | `{ok, drives, pinned, auth}` |
+| GET | `/capabilities` | — | `capabilities/v1` manifest: actions, endpoints, limits, version |
+| GET | `/health` | — | `{ok, service, version, capabilities, drives, pinned}` |
 | GET | `/drives` | — | `[{device, tray, capacity}]` |
 | GET | `/audit` | — | last 500 actions |
 | GET | `/drive/{d}` | — | tray + capacity |
@@ -154,7 +158,9 @@ Caveats:
 
 ### 1.2 ARM — job status and logs
 
-Base URL: `http://automatic-ripping-machine:8080`.
+Base URL: `http://automatic-ripping-machine:8080`. At the 2026-12-30 audit
+this name did not resolve from the CodeContainer network; if it still does not,
+treat ARM as unreachable and report that (do not guess its state or edit its DB).
 
 | Method | Path | Returns |
 |---|---|---|
@@ -183,7 +189,10 @@ disc and fail at UDF. Image raw first. Do not stop ARM jobs unless asked.
 Base URL: `http://docker-deploy:9000`.
 
 - `GET /scripts` — allowlisted script names; `rejected` names exist but failed
-  permission checks.
+  permission checks. At the 2026-12-30 audit it listed `acnh, codecontainer,
+  easyedit, fix-scripts, musicscan, ping` — **no bridge script**; trust
+  `/scripts` and report the missing host-side script rather than assuming it
+  exists. `GET /capabilities` carries the same live list and limits.
 - `POST /run/<name>` — run one script. **The name is the only input.** No
   arguments, paths or shell.
 - `404` lists the allowlist.

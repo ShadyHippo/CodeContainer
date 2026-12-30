@@ -18,6 +18,15 @@ immediately destroy its screen. `desktop start` remains a shared throwaway
 fallback; `screens view` prints the tokenized viewer URL (open the printed
 URL); `doctor` checks the environment.
 
+## Abliterated / uncensored models are dangerous — opt-in only
+
+Abliterated, uncensored, "heretic", CHiPS and similar refusal-removed models are **dangerous and are not assistants**. They are never a default and must not be treated as helpful or safe general-purpose assistants.
+
+- **Only invoke, start, download, benchmark, or switch to an abliterated/uncensored model when the user explicitly requests it in the current request.** Do not infer permission from earlier sessions or from a general "use a local model".
+- Default services, OpenCode/T3 selections, benchmarks and recommendations use the aligned/normal model.
+- If an abliterated model is running because it was explicitly requested, stop it and restore the normal default service when the task is finished.
+- Label any explicitly requested abliterated model output or benchmark as unsafe/opt-in in docs and reports. Never start the abliterated Qwen4 wrapper without its explicit opt-in guard.
+
 ## "DeepSeek" means DeepSeek V4.1 Flash
 
 When the user says "DeepSeek" (including "DeepSeek subagents"), they always mean
@@ -158,6 +167,75 @@ If a project you are asked to change ships `docker-compose.yml`, rename it to
 `compose.yaml` and update every reference — scripts, CI, docs and copied
 commands. That is a repo edit only; it does not make Docker runnable here.
 
+## Capabilities and sidecars (discover first)
+
+Do not ask the user to explain sidecars or what this container can do, and do
+not trust a remembered list. Query the live services on the internal Docker
+network first. They are tokenless by design on that trusted network (no token
+or header); never publish their ports or put them on an untrusted network.
+
+    curl -s http://docker-deploy:9000/scripts       # live deploy-script allowlist
+    curl -s http://docker-deploy:9000/capabilities  # capabilities/v1 manifest
+    curl -s http://agent-hardware-control-bridge:9000/capabilities
+    curl -s http://agent-hardware-control-bridge:9000/health
+    curl -s http://code-relay:8080/ | head          # T3 through the relay
+
+Each updated sidecar exposes `GET /capabilities` using the same
+`capabilities/v1` schema: `{schema, service, version, auth, health,
+capabilities: [{name, summary, actions, endpoints, limits}]}`. `/health` stays
+backwards compatible and links to it. Inspect the manifest before acting; do
+not rely on a cached drive list, topology or script list.
+
+| Service | Address (Docker DNS) | Capability | Source repo | DockerDeploy script / restart | Auth |
+|---|---|---|---|---|---|
+| docker-deploy | `http://docker-deploy:9000` | Runs allowlisted host deploy scripts by name (`GET /scripts`, `POST /run/<name>`); 3600s timeout, no args/paths/shell | `/root/Projects/DockerDeploy` | no script for itself; host `docker compose up -d` on Tower | none |
+| agent-hardware-control-bridge | `http://agent-hardware-control-bridge:9000` | Optical drive list/tray/speed/read-only SCSI/USB reset; read-only B580 status; fixed B580 GPU wedge reset | `/root/Projects/agent-hardware-control-bridge` | **no allowlisted script yet** (host-side `agent-hardware-control-bridge.sh` needed); host compose on Tower | none |
+| code-relay | `http://code-relay:8080` | Caddy reverse proxy to `codecontainer:3773` (T3; adds `X-Forwarded-Proto: https` for NPM) | none in `/root/Projects` (host container; runbook in `/root/.t3code/scratch/...`) | **no script yet**; host compose on Tower | none at relay (T3 auth) |
+| hermes-model-relay | `http://hermes-model-relay:8090` | HAProxy relay for Hermes to the model endpoint (`/v1`) | none in `/root/Projects` (host container) | **no script yet**; host compose on Tower | none |
+| hermes | not on this container's network; UI `https://hermes.datahippo.top` | Hermes agent gateway/webapp (`:9120` behind NPM) | setup only in `/root/.t3code/scratch/2026-12-26-say-hi-3ad19b85/hermes-setup/` | **no script yet**; host compose on Tower | own Nous sign-in |
+| Nginx Proxy Manager | host only, not on this network | TLS front for `t3code.datahippo.top` and `hermes.datahippo.top` | none in `/root/Projects` | **no script yet**; host-managed | admin UI host-side |
+| agent-sandbox-port-forward | no HTTP listener; ipvlan `192.168.0.25` all-port DNAT -> `codecontainer` | Exposes every container port on the LAN without putting the sandbox on the LAN; `docker exec` healthcheck only | `/root/Projects/agent-sandbox-port-forward` | **no script yet**; host compose on Tower | none |
+| automatic-ripping-machine (ARM) | documented `http://automatic-ripping-machine:8080`; did **not** resolve from this network at audit (2026-12-30) | Disc rip jobs/logs/UI (`arm-check`, `rescue-discs`) | `/root/Projects/automatic-ripping-machine` | **no script yet**; host stack must attach it to the CodeContainer network | JSON API used unauthenticated; UI login configurable |
+
+To redeploy a stack with no allowlisted script, ask the user to run on Tower
+(the host path is normally `/mnt/user/appdata/docker_projects/<stack>`, which is
+the compose project directory for that container):
+
+    cd /mnt/user/appdata/docker_projects/<stack>
+    docker compose pull && docker compose up -d    # add --build for source builds
+
+A new script is one root-owned `0755` regular file in DockerDeploy's
+`/scripts/`, e.g. `scripts/agent-hardware-control-bridge.sh` running
+`cd /mnt/user/appdata/docker_projects/agent-hardware-control-bridge && docker compose pull && docker compose up -d`;
+no restart is needed and `POST /run/fix-scripts` repairs modes after an edit.
+
+**Verifiable state (checked 2026-12-30; re-check before relying on it):**
+
+- **GPU:** B580 hardware is present at `0000:0a:00.0` (root port
+  `0000:00:03.1`, expected `0x8086:0xe20b`), but at audit time `xe` was not
+  bound, `/dev/dri` had no DRM nodes, and `/gpu/status` showed `present: true,
+  bound: false, drm_nodes: []`. GPU compute, VAAPI/QSV and Level Zero are
+  unavailable until `xe` is rebound. Never touch real sysfs directly. Do not
+  call `POST /gpu/reset` unless the user asks; stop GPU workloads first and
+  respect the manifest limits: fixed target/topology, single-flight lock, 60s
+  cooldown, 90s timeout; verify `zeInit` after and cap attempts.
+- **Local models (processes in this container, not sidecars):** only one GPU
+  workload at a time, and none was listening at audit time. Strata normal
+  Qwen4 UD-Q5_K_XL `127.0.0.1:8090` via
+  `/root/Projects/strata-qwen4/serve-service.sh` (providers in
+  `~/.config/opencode/opencode.jsonc`; abliterated variant is opt-in only);
+  llama.cpp Qwen4 `127.0.0.1:8123` via `/root/Projects/qwen-local/scripts/`;
+  InvokeAI image gen `0.0.0.0:5199` via `/root/Projects/image-gen/scripts/`
+  (refuses while Strata serves on 8090). Stop one before starting another;
+  never touch Strata or reset the GPU unless asked.
+- **Hermes relay:** `hermes-model-relay:8090` accepts TCP but returns no HTTP
+  response while its model backend (Strata `:8090`) is down. Test the actual
+  model endpoint, not just the relay port.
+- **Optical:** the bridge's `/capabilities`/`/health` drives are live (at audit:
+  `/dev/sr0`, `/dev/sr2`, `/dev/sr3`); map by label/identity, never a
+  remembered index. There is no `OPTICAL_TOKEN`/`X-Optical-Token` auth; do not
+  send one.
+
 ## Releasing services (docker-deploy)
 
 You cannot start, stop or inspect containers. A separate container,
@@ -169,6 +247,11 @@ and exposes one audited script per stack:
 
 - Only the **name** is input — no arguments, paths or shell. Each script pulls
   or builds and recreates only what changed; no new image means a no-op.
+- Query `GET /scripts` (or `GET /capabilities`) for what is actually callable;
+  a stack without a script cannot be redeployed from here. At audit the live
+  list was `acnh, codecontainer, easyedit, fix-scripts, musicscan, ping` — no
+  bridge/relay/ARM scripts. See "Capabilities and sidecars" for the missing
+  host-side pieces.
 - `codecontainer` recreates **this** container and kills the calling session.
   Run it only when the user asked and the work is finished.
 - You cannot add or edit scripts. `404` means the name is not allowlisted (the
