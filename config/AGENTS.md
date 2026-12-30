@@ -509,3 +509,12 @@ Inbound reaches this container on every port it binds, on the LAN and over
 Tailscale. Outbound internet works for installs and APIs; outbound SSH is
 blocked (see Git). Nothing on this network wants outbound SSH; inbound sshd is
 only for the user's editor to attach.
+
+### Download throttle — 800 Mbps aggregate cap
+
+The user shares this box's bandwidth with NAS/media traffic. **Throttle all
+downloads (model weights, packages, archives, git LFS) to 800 Mbps aggregate or
+less.** Use `curl --limit-rate 90m` per stream (≈755 Mbps), and keep the sum of
+concurrent streams under 800 Mbps. For tools with no rate limit (`hf download`,
+`uv`, `npm`, etc.), prefer a throttled `curl` or otherwise cap the transfer; do
+not start large unthrottled downloads.
