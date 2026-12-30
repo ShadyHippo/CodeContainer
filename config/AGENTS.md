@@ -191,6 +191,14 @@ infrastructure, not agent capability providers: they need no `/capabilities`
 endpoint and the agent must not call them as capability APIs (listed below only
 for reachability context).
 
+Both capability endpoints were redeployed and live-tested on 2026-12-30:
+`GET http://docker-deploy:9000/capabilities` and
+`GET http://agent-hardware-control-bridge:9000/capabilities` return HTTP 200
+`schema: capabilities/v1`, `version: 1.1.0`, tokenless. DockerDeploy also
+rejects `POST /run/agent-hardware-control-bridge` with 403 reserved (no script
+exists in its live allowlist: `acnh, codecontainer, easyedit, fix-scripts,
+musicscan, ping`).
+
 | Service | Address (Docker DNS) | Capability | Source repo | DockerDeploy script / restart | Auth |
 |---|---|---|---|---|---|
 | docker-deploy | `http://docker-deploy:9000` | Runs allowlisted host deploy scripts by name (`GET /scripts`, `POST /run/<name>`); 3600s timeout, no args/paths/shell | `/root/Projects/DockerDeploy` | no script for itself; host `docker compose up -d` on Tower | none |
@@ -217,16 +225,17 @@ no restart is needed and `POST /run/fix-scripts` repairs modes after an edit.
 is a privileged container the user manages; no script for it should exist and
 agents must never restart, recreate, stop or redeploy it.
 
-**Verifiable state (checked 2026-12-30; re-check before relying on it):**
+**Verifiable state (re-checked 2026-12-30 after redeploy; re-check again):**
 
 - **GPU:** B580 hardware is present at `0000:0a:00.0` (root port
-  `0000:00:03.1`, expected `0x8086:0xe20b`), but at audit time `xe` was not
-  bound, `/dev/dri` had no DRM nodes, and `/gpu/status` showed `present: true,
-  bound: false, drm_nodes: []`. GPU compute, VAAPI/QSV and Level Zero are
-  unavailable until `xe` is rebound. Never touch real sysfs directly. Do not
-  call `POST /gpu/reset` unless the user asks; stop GPU workloads first and
-  respect the manifest limits: fixed target/topology, single-flight lock, 60s
-  cooldown, 90s timeout; verify `zeInit` after and cap attempts.
+  `0000:00:03.1`, expected `0x8086:0xe20b`), but `xe` is still not bound:
+  `/gpu/status` showed `present: true, bound: false, power_state: D3cold,
+  drm_nodes: []`, and `/dev/dri` has no DRM nodes. GPU compute, VAAPI/QSV and
+  Level Zero are unavailable until `xe` is rebound. Never touch real sysfs
+  directly. Do not call `POST /gpu/reset` unless the user asks; stop GPU
+  workloads first and respect the manifest limits: fixed target/topology,
+  single-flight lock, 60s cooldown, 90s timeout; verify `zeInit` after and cap
+  attempts.
 - **Local models (processes in this container, not sidecars):** only one GPU
   workload at a time, and none was listening at audit time. Strata normal
   Qwen4 UD-Q5_K_XL `127.0.0.1:8090` via
@@ -239,8 +248,8 @@ agents must never restart, recreate, stop or redeploy it.
 - **Hermes relay:** `hermes-model-relay:8090` accepts TCP but returns no HTTP
   response while its model backend (Strata `:8090`) is down. Test the actual
   model endpoint, not just the relay port.
-- **Optical:** the bridge's `/capabilities`/`/health` drives are live (at audit:
-  `/dev/sr0`, `/dev/sr2`, `/dev/sr3`); map by label/identity, never a
+- **Optical:** the bridge's `/capabilities`/`/health` drives are live
+  (`/dev/sr0`, `/dev/sr2`, `/dev/sr3`); map by label/identity, never a
   remembered index. There is no `OPTICAL_TOKEN`/`X-Optical-Token` auth; do not
   send one.
 

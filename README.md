@@ -566,10 +566,16 @@ curl -s http://agent-hardware-control-bridge:9000/capabilities
 curl -s http://agent-hardware-control-bridge:9000/health
 ```
 
-Every updated sidecar serves `GET /capabilities` with the same
-`capabilities/v1` schema — `{schema, service, version, auth, health,
-capabilities: [{name, summary, actions, endpoints, limits}]}` — and keeps
-`/health` backwards compatible with a link to it.
+Only containers that grant the agent actions outside the sandbox expose
+`GET /capabilities` with the same `capabilities/v1` schema — `{schema,
+service, version, auth, health, capabilities: [{name, summary, actions,
+endpoints, limits}]}` — and keep `/health` as a healthcheck with a link to it.
+`code-relay`, `agent-sandbox-port-forward`, NPM and Hermes/`hermes-model-relay`
+are plumbing/host infrastructure, not agent capability providers, and are
+listed below only for reachability context. Both capability endpoints were
+redeployed and live-tested on 2026-12-30 (`HTTP 200`, `capabilities/v1`,
+version `1.1.0`); DockerDeploy rejects `POST /run/agent-hardware-control-bridge`
+with 403 reserved.
 
 | Service | Address | Capability | Repo / host location | DockerDeploy script | Auth |
 |---|---|---|---|---|---|
@@ -589,9 +595,10 @@ host compose files are not mounted):
 
 1. **Allowlisted deploy scripts** on Tower in
    `/mnt/user/appdata/docker_projects/DockerDeploy/scripts/` (root-owned `0755`).
-   The live allowlist at audit was `acnh, codecontainer, easyedit, fix-scripts,
-   musicscan, ping`; it had nothing for the bridge or relays. Each missing
-   script is the same shape with its own stack directory, e.g.:
+   The live allowlist is `acnh, codecontainer, easyedit, fix-scripts,
+   musicscan, ping`. No script exists or should exist for the bridge or
+   plumbing. If another non-privileged stack should be agent-deployable, add
+   the same shape with its own stack directory:
 
    ```bash
    #!/bin/bash
@@ -602,12 +609,13 @@ host compose files are not mounted):
    ```
 
    **Never create a script for `agent-hardware-control-bridge`:** it is a
-   privileged container managed only by the user; agents must never restart,
-   recreate, stop or redeploy it. Caddy, port-forward, Hermes and NPM are
-   plumbing/host infrastructure, not agent capability providers, so they don't
-   need scripts for agent use either. After editing run
-   `curl -s -XPOST http://docker-deploy:9000/run/fix-scripts` to restore root
-   ownership/modes; no DockerDeploy restart is needed.
+   privileged container managed only by the user; DockerDeploy also refuses the
+   reserved names `agent-hardware-control-bridge` and `optical-control` with
+   403. Agents must never restart, recreate, stop or redeploy it. Caddy,
+   port-forward, Hermes and NPM are plumbing/host infrastructure, not agent
+   capability providers, so they don't need scripts for agent use either.
+   After editing run `curl -s -XPOST http://docker-deploy:9000/run/fix-scripts`
+   to restore root ownership/modes; no DockerDeploy restart is needed.
 
 2. **No `/capabilities` needed for plumbing** (`code-relay`,
    `agent-sandbox-port-forward`, NPM, Hermes/`hermes-model-relay`): they are not
@@ -618,12 +626,14 @@ host compose files are not mounted):
    network (or add its network alias) so `automatic-ripping-machine:8080`
    resolves from this container; then add a `/capabilities` route.
 
-Current verifiable state (2026-12-30): the B580 at `0000:0a:00.0` was present
-but unbound from `xe` with no `/dev/dri` nodes; no local model server was
-listening (`Strata` 8090, `qwen-local` 8123, `image-gen` 5199 all closed);
-`hermes-model-relay:8090` accepted TCP but gave no HTTP response while its
-backend was down; `automatic-ripping-machine` did not resolve. Re-check rather
-than assuming any of these.
+Current verifiable state (re-checked 2026-12-30 after redeploy): both sidecar
+`/capabilities` endpoints are live (`capabilities/v1`, version `1.1.0`); the
+B580 at `0000:0a:00.0` is still present but unbound from `xe` (`power_state:
+D3cold`) with no `/dev/dri` nodes; no local model server is listening (`Strata`
+8090, `qwen-local` 8123, `image-gen` 5199 closed); `hermes-model-relay:8090`
+accepts TCP but gives no HTTP response while its backend is down;
+`automatic-ripping-machine` does not resolve. Re-check rather than assuming any
+of these.
 
 ## Releasing a container
 
