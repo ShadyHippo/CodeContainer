@@ -82,7 +82,7 @@ Durable tools:
 
 ## 1. Privileged APIs
 
-Three services matter. They are on the Docker network, not localhost.
+Two services matter for disc rescue. They are on the Docker network, not localhost.
 
 ### 1.1 agent-hardware-control-bridge — tray, speed, USB reset, read-only SCSI
 
@@ -153,9 +153,8 @@ Caveats:
 - A tray that returns `ASC 0x53 0x02 MEDIUM REMOVAL PREVENTED` needs
   `PREVENT ALLOW MEDIUM REMOVAL` first; the sidecar's `open`/`cycle` does this.
 - If the sidecar is wedged, do **not** try to restart or redeploy it:
-  `agent-hardware-control-bridge` is a privileged container managed only by
-  the user, and must never be added to DockerDeploy. Report it to the user and
-  fall back to `/dev/srN` safely if appropriate. See §1.3.
+  `agent-hardware-control-bridge` is an operator-managed privileged container.
+  Report it to the user and fall back to `/dev/srN` safely if appropriate.
 
 ### 1.2 ARM — job status and logs
 
@@ -184,30 +183,6 @@ or `mode=armcat` (`mode=download` for the file).
 ARM is for discs it can identify and rip. For a rough disc, do **not** rely on
 it: its MakeMKV/HK path fails on damaged or unknown discs, and it may mount the
 disc and fail at UDF. Image raw first. Do not stop ARM jobs unless asked.
-
-### 1.3 docker-deploy — run an allowlisted deploy script
-
-docker-deploy is **not needed for disc rescue**; it is listed only so you know
-what the allowlist is and why the bridge must never be in it. Do not use it as
-part of a rescue.
-
-Base URL: `http://docker-deploy:9000`.
-
-- `GET /scripts` — allowlisted script names; `rejected` names exist but failed
-  permission checks. At the 2026-12-30 audit it listed `acnh, codecontainer,
-  easyedit, fix-scripts, musicscan, ping` — no bridge script, and that absence
-  is intentional. Never ask for or add a bridge script. `GET /capabilities`
-  carries the same live list and limits.
-- `POST /run/<name>` — run one script. **The name is the only input.** No
-  arguments, paths or shell.
-- `404` lists the allowlist.
-- `codecontainer` recreates **this** container and kills the session. Do not
-  call it unless the user asked and the work is finished.
-
-**`agent-hardware-control-bridge` is operator-managed:** it is privileged and
-managed only by the user; agents must never restart, recreate, stop or redeploy
-it, and DockerDeploy must never have a script for it. Use docker-deploy only for
-explicitly allowlisted stacks, never to read a disc.
 
 ## 2. Triage the disc
 

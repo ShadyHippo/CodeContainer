@@ -19,11 +19,6 @@ This skill ships **CodeContainer itself** — the `ship` script builds
 are in some other repo, it does not apply: that project has its own deploy
 script, or none. Say so instead of running `ship` there.
 
-**Never use DockerDeploy or `ship` for `agent-hardware-control-bridge`** (or
-its old name `optical-control`): it is a privileged container the operator
-manages by hand. DockerDeploy refuses those reserved names, and no script for
-it may be added. If asked to ship that repo, stop and let the user redeploy it.
-
 `prep-it` is this skill's subset: the same preparation, ending before the
 commit. If the user says "prep it", run that instead.
 
