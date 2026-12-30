@@ -185,7 +185,11 @@ ARM is for discs it can identify and rip. For a rough disc, do **not** rely on
 it: its MakeMKV/HK path fails on damaged or unknown discs, and it may mount the
 disc and fail at UDF. Image raw first. Do not stop ARM jobs unless asked.
 
-### 1.3 docker-deploy — restart a sidecar
+### 1.3 docker-deploy — run an allowlisted deploy script
+
+docker-deploy is **not needed for disc rescue**; it is listed only so you know
+what the allowlist is and why the bridge must never be in it. Do not use it as
+part of a rescue.
 
 Base URL: `http://docker-deploy:9000`.
 

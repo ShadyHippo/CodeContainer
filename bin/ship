@@ -171,8 +171,15 @@ remote_sha="$(git ls-remote origin "refs/heads/${branch}" 2>/dev/null | awk 'NR=
 
 scripts_json="$(curl -fsS --max-time 5 "${DEPLOY_URL}/scripts" 2>/dev/null)" \
   || die "cannot reach ${DEPLOY_URL} - is docker-deploy up and on this network?"
-printf '%s' "$scripts_json" | grep -q "\"${DEPLOY_NAME}\"" \
-  || die "docker-deploy does not offer '${DEPLOY_NAME}': ${scripts_json}"
+printf '%s' "$scripts_json" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+raise SystemExit(0 if sys.argv[1] in data.get("scripts", []) else 1)
+' "$DEPLOY_NAME" \
+  || die "docker-deploy does not offer '${DEPLOY_NAME}' (not in callable scripts): ${scripts_json}"
 
 printf 'ship: commit %s on %s\n' "$sha" "$branch"
 printf 'ship: image  %s:latest and :%s\n' "$IMAGE" "${sha:0:12}"

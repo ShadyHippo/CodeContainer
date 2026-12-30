@@ -19,6 +19,11 @@ This skill ships **CodeContainer itself** — the `ship` script builds
 are in some other repo, it does not apply: that project has its own deploy
 script, or none. Say so instead of running `ship` there.
 
+**Never use DockerDeploy or `ship` for `agent-hardware-control-bridge`** (or
+its old name `optical-control`): it is a privileged container the operator
+manages by hand. DockerDeploy refuses those reserved names, and no script for
+it may be added. If asked to ship that repo, stop and let the user redeploy it.
+
 `prep-it` is this skill's subset: the same preparation, ending before the
 commit. If the user says "prep it", run that instead.
 
@@ -114,7 +119,10 @@ ship
 ```
 
 `ship` refuses to run unless the worktree is clean and HEAD is already on
-origin, so step 3 is a real precondition, not a formality. It then:
+origin, so step 3 is a real precondition, not a formality. DockerDeploy's
+live contract is `GET http://docker-deploy:9000/capabilities` (actions, limits
+and the `callable_scripts` allowlist); `ship` checks that `codecontainer` is in
+the callable list from `GET /scripts`. It then:
 
 1. builds `ghcr.io/shadyhippo/codecontainer:<sha>` and `:latest` with
    `buildah`, baking the commit in as `GIT_SHA`;
